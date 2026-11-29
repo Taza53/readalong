@@ -1,6 +1,3 @@
-use anyhow::{anyhow, Result};
-use std::path::Path;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct WordSpan {
     pub text: String,
@@ -8,31 +5,19 @@ pub struct WordSpan {
     pub end: usize,
 }
 
-pub fn extract_text(path: &Path) -> Result<String> {
-    let raw = pdf_extract::extract_text(path).map_err(|e| anyhow!("PDF extraction failed: {e}"))?;
-    Ok(normalize_whitespace(&raw))
-}
+const ABBREVIATIONS: &[&str] = &[
+    "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc",
+];
 
-fn normalize_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut pending_space = false;
-    for c in s.chars() {
-        if c.is_whitespace() || c == '\u{000c}' {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(c);
-        }
-    }
-    out
-}
-
-const ABBREVIATIONS: &[&str] = &["dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc"];
-
+#[cfg(test)]
 pub fn sentences(text: &str) -> Vec<String> {
+    sentence_spans(text)
+        .into_iter()
+        .map(|(start, end)| text[start..end].to_string())
+        .collect()
+}
+
+pub fn sentence_spans(text: &str) -> Vec<(usize, usize)> {
     let mut result = Vec::new();
     let mut start = 0;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -59,15 +44,21 @@ pub fn sentences(text: &str) -> Vec<String> {
         }
         let sentence = text[start..(*byte + c.len_utf8())].trim();
         if !sentence.is_empty() {
-            result.push(sentence.to_string());
+            result.push(trim_span(text, start, *byte + c.len_utf8()));
         }
         start = *byte + c.len_utf8();
     }
-    let tail = text[start..].trim();
-    if !tail.is_empty() {
-        result.push(tail.to_string());
+    if !text[start..].trim().is_empty() {
+        result.push(trim_span(text, start, text.len()));
     }
     result
+}
+
+fn trim_span(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let slice = &text[start..end];
+    let leading = slice.len() - slice.trim_start().len();
+    let trailing = slice.len() - slice.trim_end().len();
+    (start + leading, end - trailing)
 }
 
 pub fn word_spans(sentence: &str) -> Vec<WordSpan> {
@@ -115,12 +106,7 @@ mod tests {
         let text = "Dr. Smith went home. He slept! Did they? Yes.";
         assert_eq!(
             sentences(text),
-            vec![
-                "Dr. Smith went home.",
-                "He slept!",
-                "Did they?",
-                "Yes.",
-            ]
+            vec!["Dr. Smith went home.", "He slept!", "Did they?", "Yes.",]
         );
     }
 
@@ -132,10 +118,5 @@ mod tests {
             vec!["Hello", "don't", "stop"]
         );
         assert_eq!(&"Hello, don't stop."[words[2].start..words[2].end], "stop");
-    }
-
-    #[test]
-    fn no_text_is_empty() {
-        assert!(extract_text(Path::new("/no/such/file.pdf")).is_err());
     }
 }

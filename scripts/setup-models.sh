@@ -18,18 +18,19 @@ fetch() {
   echo "$sha  $path" | sha256sum -c -
 }
 
-fetch kokoro-en-v0_19.tar.bz2 \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2 \
-  912804855a04745fa77a30be545b3f9a5d15c4d66db00b88cbcd4921df605ac7
-fetch lexicon-en-us.txt \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt \
-  8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a
+fetch kokoro-multi-lang-v1_1.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2 \
+  b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed
 fetch english-mfa-v3.1.0.tar.bz2 \
   https://github.com/k2-fsa/sherpa-onnx/releases/download/fa-models/english-mfa-v3.1.0.tar.bz2 \
   86235e50fc9a8d9351c5622756c2cacd5164e3211fcbdf84bedbd00c98e916da
+fetch pdfium-linux-x64.tgz \
+  https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8179/pdfium-linux-x64.tgz \
+  b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b
 
-tar -xjf "$CACHE/kokoro-en-v0_19.tar.bz2" -C "$DATA_DIR"
-cp "$CACHE/lexicon-en-us.txt" "$DATA_DIR/lexicon-en-us.txt"
+tar -xjf "$CACHE/kokoro-multi-lang-v1_1.tar.bz2" -C "$DATA_DIR"
 tar -xjf "$CACHE/english-mfa-v3.1.0.tar.bz2" -C "$DATA_DIR"
+mkdir -p "$DATA_DIR/pdfium"
+tar -xzf "$CACHE/pdfium-linux-x64.tgz" -C "$DATA_DIR/pdfium" --strip-components=1
 
 echo "Models ready in $DATA_DIR"

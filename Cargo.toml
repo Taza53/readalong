@@ -6,6 +6,6 @@ edition = "2021"
 [dependencies]
 anyhow = "1"
 eframe = "0.37"
-pdf-extract = "0.12"
+pdfium-render = "0.9.6"
 rodio = "0.23"
 sherpa-onnx = "2.0.3"

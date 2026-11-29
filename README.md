@@ -1,8 +1,10 @@
 # ReadAlong
 
-Local, offline read-along for text-based PDFs. Natural Kokoro English speech
-with true word-level forced alignment; the current sentence and word are
-highlighted in a native egui window.
+Local, offline read-along for text-based PDFs. Pages are rendered by PDFium
+exactly as imported, with translucent sentence/word overlays at glyph positions.
+Kokoro 82M v1.1 English speech is generated from lexicon phonemes (no espeak-ng) so
+OOV words, numbers and acronyms are spelled out instead of skipped; MFA provides
+true word-level forced alignment.
 
 The interface mirrors Speechify's observed layout — dark sidebar, rounded
 reader panel, white page and a floating bottom transport bar — without using
@@ -12,11 +14,12 @@ any Speechify API, voice, model or asset.
 
 ```sh
 cargo build --release
-bash scripts/setup-models.sh   # one-time download, ~370 MB, stored outside git
+bash scripts/setup-models.sh   # one-time download, ~375 MB, stored outside git
 ```
 
-Models go to `~/.local/share/readalong/models` (`$XDG_DATA_HOME` overrides it).
-The app needs no network at runtime.
+Models, the English lexicons and the PDFium shared library go to
+`~/.local/share/readalong/models` (`$XDG_DATA_HOME` overrides it). The app needs
+no network at runtime.
 
 ## Run
 
@@ -38,5 +41,6 @@ READALONG_SMOKE_PDF=/path/to/text.pdf READALONG_SMOKE_LIMIT=5 \
   cargo test smoke -- --ignored --nocapture
 ```
 
-The ignored smoke test checks real PDF extraction, Kokoro synthesis and word-level
-alignment using the downloaded models. `READALONG_SMOKE_LIMIT` keeps large books quick.
+The ignored smoke test checks real PDFium extraction/glyph boxes, Kokoro synthesis
+and word-level alignment using the downloaded models. `READALONG_SMOKE_LIMIT`
+keeps large books quick. Scanned/image-only PDFs are not supported.

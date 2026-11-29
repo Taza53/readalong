@@ -1,25 +1,26 @@
+mod pdf;
+mod phonemes;
 mod text;
 mod voice;
 
 use eframe::egui;
-use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke,
-    Vec2, Visuals,
+    Align, Align2, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2,
+    Visuals,
 };
+use pdf::{CharBox, PdfBook, Pdfium};
 use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, MixerDeviceSink, Player};
+use std::collections::HashMap;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use voice::{Book, TimedWord};
+use voice::Book;
 
 const BG: Color32 = Color32::from_rgb(18, 18, 18);
 const SIDEBAR: Color32 = Color32::from_rgb(25, 25, 25);
 const PANEL: Color32 = Color32::from_rgb(36, 36, 36);
-const PAGE: Color32 = Color32::from_rgb(255, 255, 255);
-const INK: Color32 = Color32::from_rgb(36, 36, 36);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
 const ACCENT: Color32 = Color32::from_rgb(84, 86, 244);
 const SENTENCE_HL: Color32 = Color32::from_rgb(246, 227, 200);
@@ -36,6 +37,10 @@ struct ReadAlong {
     status: String,
     receiver: Option<Receiver<PrepareMsg>>,
     book: Option<Book>,
+    pdfium: Option<Pdfium>,
+    document: Option<PdfBook>,
+    textures: HashMap<usize, egui::TextureHandle>,
+    texture_width: u32,
     play_audio: Vec<f32>,
     playback_rate: u32,
     device: Option<MixerDeviceSink>,
@@ -84,6 +89,10 @@ impl ReadAlong {
                 .to_string(),
             receiver: None,
             book: None,
+            pdfium: None,
+            document: None,
+            textures: HashMap::new(),
+            texture_width: 0,
             play_audio: Vec::new(),
             playback_rate,
             device,
@@ -108,33 +117,48 @@ impl ReadAlong {
             self.status = "No audio output device is available.".to_string();
             return;
         }
-        self.status = "Extracting text...".to_string();
+        self.status = "Opening PDF...".to_string();
         self.book = None;
+        self.document = None;
+        self.textures.clear();
         self.play_audio.clear();
         self.player_loaded = false;
         self.playing = false;
-        let limit = self.limit;
+        let pdfium = match pdf::pdfium() {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("{e:#}");
+                return;
+            }
+        };
+        let document = match pdf::open(&pdfium, &path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("{e:#}");
+                return;
+            }
+        };
+        let mut sentences: Vec<(String, usize)> = text::sentence_spans(&document.text)
+            .into_iter()
+            .map(|(start, end)| (document.text[start..end].to_string(), start))
+            .filter(|(s, _)| text::word_spans(s).len() > 1)
+            .collect();
+        if let Some(limit) = self.limit {
+            sentences.truncate(limit);
+        }
+        if sentences.is_empty() {
+            self.status =
+                "No extractable text in this PDF. Scanned/image PDFs are not supported.".into();
+            return;
+        }
+        self.pdfium = Some(pdfium);
+        self.document = Some(document);
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
-            let result = (|| {
-                let raw = text::extract_text(&path)?;
-                let mut sentences: Vec<String> = text::sentences(&raw)
-                    .into_iter()
-                    .filter(|s| text::word_spans(s).len() > 1)
-                    .collect();
-                if let Some(limit) = limit {
-                    sentences.truncate(limit);
-                }
-                if sentences.is_empty() {
-                    return Err(anyhow::anyhow!(
-                        "No extractable text in this PDF. Scanned/image PDFs are not supported."
-                    ));
-                }
-                voice::prepare(&sentences, |done, total| {
-                    let _ = tx.send(PrepareMsg::Progress(done, total));
-                })
-            })();
+            let result = voice::prepare(&sentences, |done, total| {
+                let _ = tx.send(PrepareMsg::Progress(done, total));
+            });
             let _ = tx.send(PrepareMsg::Done(result.map_err(|e| format!("{e:#}"))));
         });
     }
@@ -153,7 +177,11 @@ impl ReadAlong {
                     self.status = format!(
                         "Ready: {} sentences{}",
                         book.sentences.len(),
-                        if self.limit.is_some() { " (preview)" } else { "" }
+                        if self.limit.is_some() {
+                            " (preview)"
+                        } else {
+                            ""
+                        }
                     );
                     if let Some(handle) = &self.device {
                         self.playback_rate = handle.config().sample_rate().get();
@@ -236,9 +264,67 @@ impl ReadAlong {
     fn close_document(&mut self) {
         self.stop();
         self.book = None;
+        self.document = None;
+        self.textures.clear();
         self.play_audio.clear();
         self.last_scrolled = None;
         self.status = "Document closed.".to_string();
+    }
+
+    fn highlight_boxes(
+        &self,
+        sentence: usize,
+        word: Option<usize>,
+    ) -> (Vec<CharBox>, Vec<CharBox>) {
+        let (Some(book), Some(document)) = (&self.book, &self.document) else {
+            return (Vec::new(), Vec::new());
+        };
+        let Some(sentence) = book.sentences.get(sentence) else {
+            return (Vec::new(), Vec::new());
+        };
+        let base = sentence.start_byte;
+        let all = document.boxes(base, base + sentence.text.len());
+        let current = word
+            .and_then(|i| sentence.words.get(i))
+            .map(|w| document.boxes(base + w.start_byte, base + w.end_byte))
+            .unwrap_or_default();
+        (all, current)
+    }
+
+    fn first_active_box(&self, sentence: usize) -> Option<CharBox> {
+        let book = self.book.as_ref()?;
+        let document = self.document.as_ref()?;
+        let sentence = book.sentences.get(sentence)?;
+        document.first_box(
+            sentence.start_byte,
+            sentence.start_byte + sentence.text.len(),
+        )
+    }
+
+    fn page_texture(
+        &mut self,
+        ctx: &egui::Context,
+        page: usize,
+        width: u32,
+    ) -> Option<egui::TextureHandle> {
+        if self.texture_width == width {
+            if let Some(texture) = self.textures.get(&page) {
+                return Some(texture.clone());
+            }
+        } else {
+            self.textures.clear();
+            self.texture_width = width;
+        }
+        let path = {
+            let document = self.document.as_ref()?;
+            document.path.clone()
+        };
+        let (rgba, w, h) =
+            pdf::render_page(self.pdfium.as_ref()?, &path, page, width as f32).ok()?;
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let texture = ctx.load_texture(format!("page-{page}"), image, egui::TextureOptions::LINEAR);
+        self.textures.insert(page, texture.clone());
+        Some(texture)
     }
 }
 
@@ -271,61 +357,26 @@ fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
     (index, word)
 }
 
-fn layout_job(
-    sentence: &str,
-    words: &[TimedWord],
-    is_active: bool,
-    word: Option<usize>,
-    large: bool,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let font = FontId::proportional(if large { 22.0 } else { 17.0 });
-    let sentence_bg = if is_active {
-        SENTENCE_HL
-    } else {
-        Color32::TRANSPARENT
-    };
-    let mut push = |text: &str, bg: Color32| {
-        if !text.is_empty() {
-            job.append(
-                text,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: INK,
-                    background: bg,
-                    ..Default::default()
-                },
-            );
-        }
-    };
-    let mut last = 0;
-    for (i, w) in words.iter().enumerate() {
-        push(&sentence[last..w.start_byte], sentence_bg);
-        let bg = if is_active && Some(i) == word {
-            WORD_HL
-        } else {
-            sentence_bg
-        };
-        push(&sentence[w.start_byte..w.end_byte], bg);
-        last = w.end_byte;
-    }
-    push(&sentence[last..], sentence_bg);
-    job
-}
-
 fn pill(label: &str, width: f32) -> Button<'_> {
-    Button::new(RichText::new(label).color(Color32::from_gray(225)).size(13.0))
-        .min_size(Vec2::new(width, 30.0))
-        .corner_radius(CornerRadius::same(15))
-        .fill(Color32::from_rgb(48, 48, 48))
-        .stroke(Stroke::NONE)
+    Button::new(
+        RichText::new(label)
+            .color(Color32::from_gray(225))
+            .size(13.0),
+    )
+    .min_size(Vec2::new(width, 30.0))
+    .corner_radius(CornerRadius::same(15))
+    .fill(Color32::from_rgb(48, 48, 48))
+    .stroke(Stroke::NONE)
 }
 
 fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
     Button::new(
         RichText::new(label)
-            .color(if accent { Color32::WHITE } else { Color32::from_gray(235) })
+            .color(if accent {
+                Color32::WHITE
+            } else {
+                Color32::from_gray(235)
+            })
             .size(13.0),
     )
     .min_size(Vec2::new(width, 40.0))
@@ -385,13 +436,11 @@ impl eframe::App for ReadAlong {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    let add = Button::new(
-                        RichText::new("Add PDF").color(Color32::WHITE).strong(),
-                    )
-                    .min_size(Vec2::new(256.0, 40.0))
-                    .corner_radius(CornerRadius::same(20))
-                    .fill(ACCENT)
-                    .stroke(Stroke::NONE);
+                    let add = Button::new(RichText::new("Add PDF").color(Color32::WHITE).strong())
+                        .min_size(Vec2::new(256.0, 40.0))
+                        .corner_radius(CornerRadius::same(20))
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE);
                     if ui.add(add).clicked() {
                         self.status = "Drag a PDF onto the window, or paste a path below.".into();
                     }
@@ -470,7 +519,8 @@ impl eframe::App for ReadAlong {
                                     self.close_document();
                                 }
                                 if ui.add(pill("Contents", 78.0)).clicked() {
-                                    self.status = "Contents panel is not in this local build.".into();
+                                    self.status =
+                                        "Contents panel is not in this local build.".into();
                                 }
                                 if ui.add(pill("Search", 68.0)).clicked() {
                                     self.status = "Search is not in this local build.".into();
@@ -481,8 +531,30 @@ impl eframe::App for ReadAlong {
                     });
 
                 let mut position = self.position();
+                let (current_sentence, current_word) = self
+                    .book
+                    .as_ref()
+                    .map(|book| active(book, position))
+                    .unwrap_or((0, None));
+                let pages = self
+                    .document
+                    .as_ref()
+                    .map(|d| d.pages.clone())
+                    .unwrap_or_default();
+                let has_document = self.document.is_some();
+                let (sentence_boxes, word_boxes) =
+                    self.highlight_boxes(current_sentence, current_word);
+                let first_active_box = self.first_active_box(current_sentence);
+                let sentence_fill = Color32::from_rgba_unmultiplied(
+                    SENTENCE_HL.r(),
+                    SENTENCE_HL.g(),
+                    SENTENCE_HL.b(),
+                    110,
+                );
+                let word_fill =
+                    Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let Some(book) = &self.book else {
+                    if !has_document {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new("Load a text-based PDF to begin.")
@@ -491,8 +563,7 @@ impl eframe::App for ReadAlong {
                             );
                         });
                         return;
-                    };
-                    let (current_sentence, current_word) = active(book, position);
+                    }
                     let page_width = (ui.available_width() - 32.0).clamp(320.0, 720.0);
                     let left = ((ui.available_width() - page_width) * 0.5).max(16.0);
                     let mut scroll_to = None;
@@ -500,30 +571,48 @@ impl eframe::App for ReadAlong {
                         ui.add_space(left);
                         ui.vertical(|ui| {
                             ui.set_width(page_width);
-                            Frame::new()
-                                .fill(PAGE)
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(220, 220, 220)))
-                                .corner_radius(CornerRadius::same(3))
-                                .inner_margin(Margin::symmetric(48, 40))
-                                .outer_margin(Margin::symmetric(0, 12))
-                                .show(ui, |ui| {
-                                    for (i, sentence) in book.sentences.iter().enumerate() {
-                                        let is_active = i == current_sentence;
-                                        let job = layout_job(
-                                            &sentence.text,
-                                            &sentence.words,
-                                            is_active,
-                                            if is_active { current_word } else { None },
-                                            i < 2 && sentence.words.len() <= 8,
-                                        );
-                                        let response =
-                                            ui.add(egui::Label::new(job).selectable(false));
-                                        if is_active {
-                                            scroll_to = Some(response.rect);
-                                        }
-                                        ui.add_space(12.0);
-                                    }
-                                });
+                            for (page_index, page) in pages.iter().enumerate() {
+                                let height = page.display_height(page_width);
+                                let (_, rect) = ui.allocate_space(Vec2::new(page_width, height));
+                                if let Some(active) =
+                                    first_active_box.filter(|b| b.page == page_index)
+                                {
+                                    scroll_to = Some(pdf::screen_box(page, active, rect));
+                                }
+                                if !rect.intersects(ui.clip_rect()) {
+                                    ui.add_space(12.0);
+                                    continue;
+                                }
+                                let painter = ui.painter_at(rect);
+                                if let Some(texture) =
+                                    self.page_texture(ui.ctx(), page_index, page_width as u32)
+                                {
+                                    painter.image(
+                                        texture.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                for b in sentence_boxes.iter().filter(|b| b.page == page_index) {
+                                    painter.rect_filled(
+                                        pdf::screen_box(page, *b, rect),
+                                        1.0,
+                                        sentence_fill,
+                                    );
+                                }
+                                for b in word_boxes.iter().filter(|b| b.page == page_index) {
+                                    painter.rect_filled(
+                                        pdf::screen_box(page, *b, rect),
+                                        1.0,
+                                        word_fill,
+                                    );
+                                }
+                                ui.add_space(12.0);
+                            }
                         });
                     });
                     if self.last_scrolled != Some(current_sentence) {
@@ -543,7 +632,7 @@ impl eframe::App for ReadAlong {
                     .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
                     .frame(
                         Frame::new()
-                            .fill(Color32::from_rgba_premultiplied(31, 31, 31, 235))
+                            .fill(Color32::from_rgba_unmultiplied(31, 31, 31, 235))
                             .corner_radius(CornerRadius::same(20))
                             .inner_margin(Margin::symmetric(12, 8))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(64, 64, 64))),
@@ -586,49 +675,165 @@ impl eframe::App for ReadAlong {
 #[cfg(test)]
 mod smoke {
     use super::*;
+    use crate::voice::{Book, TimedSentence, TimedWord};
+    use pdf::PageLayout;
     use std::path::Path;
 
     #[test]
-    fn highlights_current_word() {
-        let words = vec![
-            TimedWord {
-                text: "Hello".into(),
-                start_byte: 0,
-                end_byte: 5,
-                start: 0.0,
-                end: 0.5,
-            },
-            TimedWord {
-                text: "world".into(),
-                start_byte: 6,
-                end_byte: 11,
-                start: 0.5,
-                end: 1.0,
-            },
-        ];
-        let job = layout_job("Hello world", &words, true, Some(1), false);
-        let backgrounds: Vec<_> = job
-            .sections
-            .iter()
-            .map(|s| s.format.background)
-            .collect();
-        assert!(backgrounds.contains(&SENTENCE_HL));
-        assert!(backgrounds.contains(&WORD_HL));
+    fn tracks_active_word() {
+        let book = Book {
+            sentences: vec![
+                TimedSentence {
+                    text: "Hello world".into(),
+                    words: vec![
+                        TimedWord {
+                            start_byte: 0,
+                            end_byte: 5,
+                            start: 0.0,
+                            end: 0.5,
+                        },
+                        TimedWord {
+                            start_byte: 6,
+                            end_byte: 11,
+                            start: 0.5,
+                            end: 1.0,
+                        },
+                    ],
+                    start: 0.0,
+                    start_byte: 0,
+                },
+                TimedSentence {
+                    text: "Again".into(),
+                    words: vec![TimedWord {
+                        start_byte: 0,
+                        end_byte: 5,
+                        start: 0.0,
+                        end: 0.5,
+                    }],
+                    start: 1.0,
+                    start_byte: 12,
+                },
+            ],
+            samples: Vec::new(),
+            sample_rate: 24_000,
+            duration: 1.5,
+        };
+        assert_eq!(active(&book, 0.1), (0, Some(0)));
+        assert_eq!(active(&book, 0.7), (0, Some(1)));
+        assert_eq!(active(&book, 1.2), (1, Some(0)));
+    }
+
+    #[test]
+    fn maps_word_to_pdf_boxes() {
+        let doc = PdfBook {
+            path: PathBuf::from("test.pdf"),
+            pages: vec![PageLayout {
+                width: 600.0,
+                height: 800.0,
+                rotation: 0,
+            }],
+            text: "Hello world".into(),
+            chars: vec![
+                (
+                    0,
+                    1,
+                    CharBox {
+                        page: 0,
+                        left: 10.0,
+                        bottom: 20.0,
+                        right: 20.0,
+                        top: 30.0,
+                    },
+                ),
+                (
+                    1,
+                    2,
+                    CharBox {
+                        page: 0,
+                        left: 20.0,
+                        bottom: 20.0,
+                        right: 30.0,
+                        top: 30.0,
+                    },
+                ),
+                (
+                    2,
+                    3,
+                    CharBox {
+                        page: 0,
+                        left: 30.0,
+                        bottom: 20.0,
+                        right: 40.0,
+                        top: 30.0,
+                    },
+                ),
+                (
+                    3,
+                    4,
+                    CharBox {
+                        page: 0,
+                        left: 40.0,
+                        bottom: 20.0,
+                        right: 50.0,
+                        top: 30.0,
+                    },
+                ),
+                (
+                    4,
+                    5,
+                    CharBox {
+                        page: 0,
+                        left: 50.0,
+                        bottom: 20.0,
+                        right: 60.0,
+                        top: 30.0,
+                    },
+                ),
+                (
+                    6,
+                    7,
+                    CharBox {
+                        page: 0,
+                        left: 70.0,
+                        bottom: 20.0,
+                        right: 80.0,
+                        top: 30.0,
+                    },
+                ),
+            ],
+        };
+        assert_eq!(doc.boxes(6, 11).len(), 1);
+        assert_eq!(doc.boxes(0, 5).len(), 5);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 800.0));
+        let screen = pdf::screen_box(&doc.pages[0], doc.boxes(6, 11)[0], rect);
+        assert!(screen.min.x > 60.0 && screen.max.x < 110.0);
     }
 
     #[test]
     #[ignore = "manual: needs downloaded models and READALONG_SMOKE_PDF"]
     fn end_to_end() {
-        let Ok(pdf) = std::env::var("READALONG_SMOKE_PDF") else {
+        let Ok(path) = std::env::var("READALONG_SMOKE_PDF") else {
             return;
         };
         let limit = std::env::var("READALONG_SMOKE_LIMIT")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(5);
-        let raw = text::extract_text(Path::new(&pdf)).unwrap();
-        let mut sentences = text::sentences(&raw);
-        println!("extracted {} chars from {pdf}", raw.len());
+        let pdfium = pdf::pdfium().unwrap();
+        let document = pdf::open(&pdfium, Path::new(&path)).unwrap();
+        let (rgba, w, h) = pdf::render_page(&pdfium, Path::new(&path), 0, 720.0).unwrap();
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let ink = rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] < 200 || p[1] < 200 || p[2] < 200)
+            .count();
+        assert!(ink > 100, "rendered page {w}x{h} has no visible content");
+        let mut sentences: Vec<(String, usize)> = text::sentence_spans(&document.text)
+            .into_iter()
+            .map(|(start, end)| (document.text[start..end].to_string(), start))
+            .filter(|(s, _)| text::word_spans(s).len() > 1)
+            .collect();
+        println!("extracted {} chars from {path}", document.text.len());
         sentences.truncate(limit);
         let book = voice::prepare(&sentences, |_, _| {}).unwrap();
         println!(
@@ -644,13 +849,22 @@ mod smoke {
                 sentence
                     .words
                     .iter()
-                    .map(|w| format!("{:.2}-{:.2} {}", w.start, w.end, w.text))
+                    .map(|w| format!("{:.2}-{:.2}", w.start, w.end))
                     .collect::<Vec<_>>()
                     .join(" | ")
             );
+            assert!(!document
+                .boxes(
+                    sentence.start_byte,
+                    sentence.start_byte + sentence.text.len()
+                )
+                .is_empty());
         }
         assert!(book.duration > 0.0);
-        assert!(book.sentences.iter().all(|s| s.words.iter().all(|w| w.end > w.start)));
+        assert!(book
+            .sentences
+            .iter()
+            .all(|s| s.words.iter().all(|w| w.end > w.start)));
     }
 }
 

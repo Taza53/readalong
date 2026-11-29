@@ -1,0 +1,182 @@
+use anyhow::{Context, Result};
+use eframe::egui;
+pub use pdfium_render::prelude::Pdfium;
+use pdfium_render::prelude::{PdfPageRenderRotation, PdfRenderConfig};
+use std::path::{Path, PathBuf};
+
+use crate::voice::model_dir;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CharBox {
+    pub page: usize,
+    pub left: f32,
+    pub bottom: f32,
+    pub right: f32,
+    pub top: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PageLayout {
+    pub width: f32,
+    pub height: f32,
+    pub rotation: u8,
+}
+
+impl PageLayout {
+    pub fn display_height(&self, width: f32) -> f32 {
+        let (w, h) = if self.rotation % 2 == 1 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        width * h / w
+    }
+}
+
+#[derive(Debug)]
+pub struct PdfBook {
+    pub path: PathBuf,
+    pub pages: Vec<PageLayout>,
+    pub text: String,
+    pub chars: Vec<(usize, usize, CharBox)>,
+}
+
+pub fn pdfium() -> Result<Pdfium> {
+    let lib = Pdfium::pdfium_platform_library_name_at_path(&model_dir().join("pdfium"));
+    if lib.is_file() {
+        return Ok(Pdfium::new(Pdfium::bind_to_library(&lib)?));
+    }
+    Ok(Pdfium::new(Pdfium::bind_to_system_library()?))
+}
+
+pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
+    let doc = pdfium
+        .load_pdf_from_file(path, None)
+        .with_context(|| format!("Could not open {}", path.display()))?;
+    let mut pages = Vec::new();
+    let mut text = String::new();
+    let mut chars = Vec::new();
+    for (page_index, page) in doc.pages().iter().enumerate() {
+        let rotation = match page.rotation()? {
+            PdfPageRenderRotation::None => 0,
+            PdfPageRenderRotation::Degrees90 => 1,
+            PdfPageRenderRotation::Degrees180 => 2,
+            PdfPageRenderRotation::Degrees270 => 3,
+        };
+        pages.push(PageLayout {
+            width: page.width().value,
+            height: page.height().value,
+            rotation,
+        });
+        let page_text = page.text()?;
+        for ch in page_text.chars().iter() {
+            let Some(s) = ch.unicode_string() else {
+                continue;
+            };
+            for c in s.chars() {
+                if c.is_whitespace() {
+                    if !text.is_empty() && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
+                    continue;
+                }
+                let start = text.len();
+                text.push(c);
+                let bounds = ch.loose_bounds()?;
+                chars.push((
+                    start,
+                    text.len(),
+                    CharBox {
+                        page: page_index,
+                        left: bounds.left().value,
+                        bottom: bounds.bottom().value,
+                        right: bounds.right().value,
+                        top: bounds.top().value,
+                    },
+                ));
+            }
+        }
+        if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+    }
+    Ok(PdfBook {
+        path: path.to_path_buf(),
+        pages,
+        text,
+        chars,
+    })
+}
+
+impl PdfBook {
+    pub fn boxes(&self, start: usize, end: usize) -> Vec<CharBox> {
+        self.chars
+            .iter()
+            .filter(|(s, e, _)| *s < end && *e > start)
+            .map(|(_, _, b)| *b)
+            .collect()
+    }
+
+    pub fn first_box(&self, start: usize, end: usize) -> Option<CharBox> {
+        self.chars
+            .iter()
+            .find(|(s, e, _)| *s < end && *e > start)
+            .map(|(_, _, b)| *b)
+    }
+}
+
+pub fn render_page(
+    pdfium: &Pdfium,
+    path: &Path,
+    page: usize,
+    width: f32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let doc = pdfium
+        .load_pdf_from_file(path, None)
+        .with_context(|| format!("Could not open {}", path.display()))?;
+    let page = doc
+        .pages()
+        .get(page as i32)
+        .with_context(|| format!("PDF page {page} is missing"))?;
+    let bitmap = page.render_with_config(&PdfRenderConfig::new().set_target_width(width as i32))?;
+    Ok((
+        bitmap.as_rgba_bytes(),
+        bitmap.width() as u32,
+        bitmap.height() as u32,
+    ))
+}
+
+pub fn screen_box(page: &PageLayout, b: CharBox, rect: egui::Rect) -> egui::Rect {
+    let corners = [
+        (b.left, b.bottom),
+        (b.left, b.top),
+        (b.right, b.bottom),
+        (b.right, b.top),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let (nx, ny) = match page.rotation {
+            1 => (y, page.width - x),
+            2 => (page.width - x, page.height - y),
+            3 => (page.height - y, x),
+            _ => (x, y),
+        };
+        min_x = min_x.min(nx);
+        max_x = max_x.max(nx);
+        min_y = min_y.min(ny);
+        max_y = max_y.max(ny);
+    }
+    let (w, h) = if page.rotation % 2 == 1 {
+        (page.height, page.width)
+    } else {
+        (page.width, page.height)
+    };
+    let x0 = rect.left() + min_x / w * rect.width();
+    let x1 = rect.left() + max_x / w * rect.width();
+    let y0 = rect.top() + (1.0 - max_y / h) * rect.height();
+    let y1 = rect.top() + (1.0 - min_y / h) * rect.height();
+    egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+}
