@@ -1,0 +1,11 @@
+[package]
+name = "readalong"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+eframe = "0.37"
+pdf-extract = "0.12"
+rodio = "0.23"
+sherpa-onnx = "2.0.3"
