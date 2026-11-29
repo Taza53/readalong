@@ -1,0 +1,397 @@
+mod text;
+mod voice;
+
+use eframe::egui;
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Color32, FontId};
+use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, MixerDeviceSink, Player};
+use std::num::NonZero;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use voice::{Book, TimedWord};
+
+enum PrepareMsg {
+    Progress(usize, usize),
+    Done(Result<Book, String>),
+}
+
+struct ReadAlong {
+    path: String,
+    status: String,
+    receiver: Option<Receiver<PrepareMsg>>,
+    book: Option<Book>,
+    play_audio: Vec<f32>,
+    playback_rate: u32,
+    device: Option<MixerDeviceSink>,
+    player: Option<Player>,
+    player_loaded: bool,
+    playing: bool,
+    last_scrolled: Option<usize>,
+}
+
+impl ReadAlong {
+    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let (device, player): (Option<MixerDeviceSink>, Option<Player>) =
+            match DeviceSinkBuilder::open_default_sink() {
+                Ok(handle) => {
+                    let player = Player::connect_new(&handle.mixer());
+                    (Some(handle), Some(player))
+                }
+                Err(e) => {
+                    eprintln!("Audio output unavailable: {e}");
+                    (None, None)
+                }
+            };
+        let playback_rate = device
+            .as_ref()
+            .map(|h| h.config().sample_rate().get())
+            .unwrap_or(48_000);
+        Self {
+            path: String::new(),
+            status: "Choose a text-based PDF. Run scripts/setup-models.sh once before first use."
+                .to_string(),
+            receiver: None,
+            book: None,
+            play_audio: Vec::new(),
+            playback_rate,
+            device,
+            player,
+            player_loaded: false,
+            playing: false,
+            last_scrolled: None,
+        }
+    }
+
+    fn load(&mut self) {
+        let path = PathBuf::from(&self.path);
+        if !path.is_file() {
+            self.status = format!("Not a file: {}", path.display());
+            return;
+        }
+        if self.player.is_none() {
+            self.status = "No audio output device is available.".to_string();
+            return;
+        }
+        self.status = "Extracting text...".to_string();
+        self.book = None;
+        self.play_audio.clear();
+        self.player_loaded = false;
+        self.playing = false;
+        let (tx, rx) = mpsc::channel();
+        self.receiver = Some(rx);
+        std::thread::spawn(move || {
+            let result = (|| {
+                let raw = text::extract_text(&path)?;
+                let sentences: Vec<String> = text::sentences(&raw)
+                    .into_iter()
+                    .filter(|s| text::word_spans(s).len() > 1)
+                    .collect();
+                if sentences.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "No extractable text in this PDF. Scanned/image PDFs are not supported."
+                    ));
+                }
+                voice::prepare(&sentences, |done, total| {
+                    let _ = tx.send(PrepareMsg::Progress(done, total));
+                })
+            })();
+            let _ = tx.send(PrepareMsg::Done(result.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn poll(&mut self) {
+        let messages: Vec<PrepareMsg> = match &self.receiver {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return,
+        };
+        for msg in messages {
+            match msg {
+                PrepareMsg::Progress(done, total) => {
+                    self.status = format!("Synthesizing and aligning: {done}/{total}");
+                }
+                PrepareMsg::Done(Ok(book)) => {
+                    self.status = format!("Ready: {} sentences", book.sentences.len());
+                    if let Some(handle) = &self.device {
+                        self.playback_rate = handle.config().sample_rate().get();
+                        self.play_audio = if book.sample_rate == self.playback_rate {
+                            book.samples.clone()
+                        } else {
+                            resample(&book.samples, book.sample_rate, self.playback_rate)
+                        };
+                    }
+                    self.book = Some(book);
+                    self.receiver = None;
+                    self.last_scrolled = None;
+                }
+                PrepareMsg::Done(Err(e)) => {
+                    self.status = e;
+                    self.receiver = None;
+                }
+            }
+        }
+    }
+
+    fn position(&self) -> f32 {
+        self.player
+            .as_ref()
+            .map(|p| p.get_pos().as_secs_f32())
+            .unwrap_or(0.0)
+    }
+
+    fn start_at(&mut self, seconds: f32) {
+        let Some(player) = &self.player else { return };
+        if self.play_audio.is_empty() {
+            return;
+        }
+        if !self.player_loaded || player.empty() {
+            player.append(SamplesBuffer::new(
+                NonZero::new(1).unwrap(),
+                NonZero::new(self.playback_rate).unwrap(),
+                self.play_audio.clone(),
+            ));
+            player.pause();
+            self.player_loaded = true;
+        }
+        let seconds = seconds.max(0.0);
+        let _ = player.try_seek(Duration::from_secs_f32(seconds));
+        player.play();
+        self.playing = true;
+    }
+
+    fn toggle(&mut self) {
+        if self.book.is_none() || self.play_audio.is_empty() {
+            self.status = "Load a PDF first.".to_string();
+            return;
+        }
+        let Some(player) = &self.player else { return };
+        if self.playing {
+            player.pause();
+            self.playing = false;
+        } else {
+            let at = self.position();
+            self.start_at(at);
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(player) = &self.player {
+            player.stop();
+        }
+        self.playing = false;
+        self.player_loaded = false;
+    }
+}
+
+fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let len = (samples.len() as u64 * to as u64 / from as u64) as usize;
+    (0..len)
+        .map(|i| {
+            let pos = i as f64 * from as f64 / to as f64;
+            let lo = pos as usize;
+            let hi = (lo + 1).min(samples.len() - 1);
+            let t = (pos - lo as f64) as f32;
+            samples[lo] * (1.0 - t) + samples[hi] * t
+        })
+        .collect()
+}
+
+fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
+    let index = book
+        .sentences
+        .partition_point(|s| s.start <= at)
+        .saturating_sub(1);
+    let sentence = &book.sentences[index];
+    let word = sentence
+        .words
+        .iter()
+        .position(|w| at >= sentence.start + w.start && at < sentence.start + w.end);
+    (index, word)
+}
+
+fn layout_job(sentence: &str, words: &[TimedWord], is_active: bool, word: Option<usize>) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let base = if is_active {
+        Color32::from_gray(235)
+    } else {
+        Color32::from_gray(140)
+    };
+    let font = FontId::proportional(17.0);
+    let mut last = 0;
+    for (i, w) in words.iter().enumerate() {
+        if w.start_byte > last {
+            job.append(
+                &sentence[last..w.start_byte],
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: base,
+                    ..Default::default()
+                },
+            );
+        }
+        let highlighted = is_active && Some(i) == word;
+        job.append(
+            &sentence[w.start_byte..w.end_byte],
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: if highlighted {
+                    Color32::from_rgb(40, 25, 0)
+                } else {
+                    base
+                },
+                background: if highlighted {
+                    Color32::from_rgb(255, 205, 80)
+                } else {
+                    Color32::TRANSPARENT
+                },
+                ..Default::default()
+            },
+        );
+        last = w.end_byte;
+    }
+    if last < sentence.len() {
+        job.append(
+            &sentence[last..],
+            0.0,
+            TextFormat {
+                font_id: font,
+                color: base,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+impl eframe::App for ReadAlong {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(path) = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| PathBuf::from(f.path())).next()
+        }) {
+            self.path = path.to_string_lossy().into_owned();
+            self.load();
+        }
+        self.poll();
+
+        if self.playing {
+            if let Some(book) = &self.book {
+                if self.position() >= book.duration - 0.01 || self.player.as_ref().is_some_and(|p| p.empty()) {
+                    self.stop();
+                }
+            }
+        }
+        if self.playing || self.receiver.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut position = self.position();
+
+        egui::Panel::top("controls").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("PDF");
+                ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(420.0));
+                if ui.button("Load").clicked() {
+                    self.load();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(if self.playing { "Pause" } else { "Play" }).clicked() {
+                    self.toggle();
+                }
+                if ui.button("Stop").clicked() {
+                    self.stop();
+                    position = 0.0;
+                }
+                let duration = self.book.as_ref().map(|b| b.duration).unwrap_or(1.0);
+                let slider = egui::Slider::new(&mut position, 0.0..=duration).show_value(false);
+                if ui.add(slider).changed() {
+                    self.start_at(position);
+                }
+                if let Some(book) = &self.book {
+                    ui.label(format!("{} / {} s", position as u32, book.duration as u32));
+                }
+            });
+            ui.label(&self.status);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let Some(book) = &self.book else {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Load a text-based PDF to begin.");
+                });
+                return;
+            };
+            let (current_sentence, current_word) = active(book, position);
+            let mut scroll_to = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (i, sentence) in book.sentences.iter().enumerate() {
+                    let is_active = i == current_sentence;
+                    let job = layout_job(
+                        &sentence.text,
+                        &sentence.words,
+                        is_active,
+                        if is_active { current_word } else { None },
+                    );
+                    let response = ui.add(egui::Label::new(job).selectable(false));
+                    if is_active {
+                        scroll_to = Some(response.rect);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+            if self.last_scrolled != Some(current_sentence) {
+                if let Some(rect) = scroll_to {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+                self.last_scrolled = Some(current_sentence);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod smoke {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    #[ignore = "manual: needs downloaded models and READALONG_SMOKE_PDF"]
+    fn end_to_end() {
+        let Ok(pdf) = std::env::var("READALONG_SMOKE_PDF") else { return };
+        let raw = text::extract_text(Path::new(&pdf)).unwrap();
+        let sentences = text::sentences(&raw);
+        println!("sentences: {sentences:?}");
+        let book = voice::prepare(&sentences, |_, _| {}).unwrap();
+        println!("sample rate: {}, duration: {:.2}s", book.sample_rate, book.duration);
+        for sentence in &book.sentences {
+            println!("{}", sentence.text);
+            for word in &sentence.words {
+                println!("  {:.2}-{:.2} {}", word.start, word.end, word.text);
+            }
+        }
+        assert!(book.duration > 0.0);
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 760.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ReadAlong",
+        options,
+        Box::new(|cc| Ok(Box::new(ReadAlong::new(cc)))),
+    )
+}
