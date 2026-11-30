@@ -117,7 +117,8 @@ pub fn prepare(
                 ),
                 ..Default::default()
             },
-            num_threads: 2,
+            num_threads: std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(i32::MAX as usize) as i32),
             ..Default::default()
         },
         ..Default::default()
