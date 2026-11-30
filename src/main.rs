@@ -723,7 +723,8 @@ fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
     let word = sentence
         .words
         .iter()
-        .position(|w| at >= sentence.start + w.start && at < sentence.start + w.end);
+        .rposition(|w| at >= sentence.start + w.start)
+        .or_else(|| sentence.words.first().map(|_| 0));
     (index, word)
 }
 
@@ -977,7 +978,7 @@ impl eframe::App for ReadAlong {
                     SENTENCE_HL.r(),
                     SENTENCE_HL.g(),
                     SENTENCE_HL.b(),
-                    110,
+                    135,
                 );
                 let word_fill =
                     Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
@@ -1232,6 +1233,39 @@ mod smoke {
         assert_eq!(active(&book, 0.1), (0, Some(0)));
         assert_eq!(active(&book, 0.7), (0, Some(1)));
         assert_eq!(active(&book, 1.2), (1, Some(0)));
+    }
+
+    #[test]
+    fn always_highlights_a_word_when_the_sentence_has_words() {
+        let book = Book {
+            sentences: vec![TimedSentence {
+                text: "Hello world".into(),
+                words: vec![
+                    TimedWord {
+                        start_byte: 0,
+                        end_byte: 5,
+                        start: 0.2,
+                        end: 0.6,
+                    },
+                    TimedWord {
+                        start_byte: 6,
+                        end_byte: 11,
+                        start: 0.8,
+                        end: 1.2,
+                    },
+                ],
+                start: 0.0,
+                start_byte: 0,
+            }],
+            samples: Vec::new(),
+            sample_rate: 24_000,
+            duration: 1.5,
+            cached: false,
+        };
+        assert_eq!(active(&book, 0.1), (0, Some(0)));
+        assert_eq!(active(&book, 0.7), (0, Some(0)));
+        assert_eq!(active(&book, 0.9), (0, Some(1)));
+        assert_eq!(active(&book, 1.4), (0, Some(1)));
     }
 
     #[test]
