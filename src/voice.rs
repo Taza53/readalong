@@ -322,6 +322,7 @@ pub fn prepare(
     let mut resources: Option<Resources> = None;
     let mut tts_time = std::time::Duration::ZERO;
     let mut align_time = std::time::Duration::ZERO;
+    let mut saves = Vec::new();
     let mut done = 0;
 
     for chunk_sentences in sentences.chunks(CHUNK_SIZE) {
@@ -354,17 +355,25 @@ pub fn prepare(
             &mut emit,
         )?;
         done += chunk.sentences.len();
-        if let Err(e) = save_cache(pdf, chunk_sentences, &chunk) {
-            eprintln!("Audio cache was not saved: {e:#}");
-        }
         emit(PrepareEvent::Chunk {
             book: chunk.clone(),
             done,
             total,
         });
+        let save_pdf = pdf.to_path_buf();
+        let save_sentences = chunk_sentences.to_vec();
+        let save_chunk = chunk.clone();
+        saves.push(std::thread::spawn(move || {
+            if let Err(e) = save_cache(&save_pdf, &save_sentences, &save_chunk) {
+                eprintln!("Audio cache was not saved: {e:#}");
+            }
+        }));
         append_chunk(&mut book, chunk);
     }
 
+    for save in saves {
+        let _ = save.join();
+    }
     eprintln!(
         "prepared {} sentences in {:?} (tts {:?}, align {:?})",
         total,
