@@ -971,7 +971,17 @@ impl eframe::App for ReadAlong {
                             let slider = egui::Slider::new(&mut position, 0.0..=duration)
                                 .show_value(false)
                                 .trailing_fill(true);
-                            if ui.add_sized(Vec2::new(260.0, 20.0), slider).changed() {
+                            let response = ui.add_sized(Vec2::new(260.0, 20.0), slider);
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                CornerRadius::same(10),
+                                Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 180),
+                                ),
+                                egui::StrokeKind::Outside,
+                            );
+                            if response.changed() {
                                 self.start_at(book_time(position, self.speed));
                             }
                             ui.label(
