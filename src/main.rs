@@ -90,7 +90,7 @@ struct ReadAlong {
     book: Option<Book>,
     pdfium: Option<Pdfium>,
     document: Option<PdfBook>,
-    textures: HashMap<usize, egui::TextureHandle>,
+    textures: HashMap<usize, (egui::TextureHandle, egui::TextureHandle)>,
     texture_width: u32,
     play_audio: Vec<f32>,
     playback_rate: u32,
@@ -113,7 +113,7 @@ impl ReadAlong {
         visuals.widgets.noninteractive.bg_fill = SIDEBAR;
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(48, 48, 48);
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 58, 58);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(58, 58, 58);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(72, 72, 72);
         visuals.selection.bg_fill = ACCENT;
         cc.egui_ctx.set_visuals(visuals);
 
@@ -463,10 +463,10 @@ impl ReadAlong {
         ctx: &egui::Context,
         page: usize,
         width: u32,
-    ) -> Option<egui::TextureHandle> {
+    ) -> Option<(egui::TextureHandle, egui::TextureHandle)> {
         if self.texture_width == width {
-            if let Some(texture) = self.textures.get(&page) {
-                return Some(texture.clone());
+            if let Some(textures) = self.textures.get(&page) {
+                return Some(textures.clone());
             }
         } else {
             self.textures.clear();
@@ -478,11 +478,45 @@ impl ReadAlong {
         };
         let (rgba, w, h) =
             pdf::render_page(self.pdfium.as_ref()?, &path, page, width as f32).ok()?;
-        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        let texture = ctx.load_texture(format!("page-{page}"), image, egui::TextureOptions::LINEAR);
-        self.textures.insert(page, texture.clone());
-        Some(texture)
+        let size = [w as usize, h as usize];
+        let page_texture = ctx.load_texture(
+            format!("page-{page}"),
+            egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let ink_texture = ctx.load_texture(
+            format!("ink-{page}"),
+            egui::ColorImage::from_rgba_unmultiplied(size, &ink_mask(&rgba)),
+            egui::TextureOptions::LINEAR,
+        );
+        let textures = (page_texture, ink_texture);
+        self.textures.insert(page, textures.clone());
+        Some(textures)
     }
+}
+
+/// Turns a white PDF page into a transparent layer containing only the ink.
+/// Keeping the original ink color lets highlights sit behind the glyphs.
+fn ink_mask(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4)
+        .flat_map(|pixel| {
+            let min = pixel[0].min(pixel[1]).min(pixel[2]);
+            let alpha = 255 - min;
+            if alpha == 0 {
+                return [0, 0, 0, 0];
+            }
+            let background = 255 - alpha as u16;
+            let channel = |value: u8| {
+                ((value as u16).saturating_sub(background) * 255 / alpha as u16).min(255) as u8
+            };
+            [
+                channel(pixel[0]),
+                channel(pixel[1]),
+                channel(pixel[2]),
+                alpha,
+            ]
+        })
+        .collect()
 }
 
 fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
@@ -562,12 +596,11 @@ fn pill(label: &str, width: f32) -> Button<'_> {
     )
     .min_size(Vec2::new(width, 30.0))
     .corner_radius(CornerRadius::same(15))
-    .fill(Color32::from_rgb(48, 48, 48))
-    .stroke(Stroke::NONE)
+    .truncate()
 }
 
 fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
-    Button::new(
+    let button = Button::new(
         RichText::new(label)
             .color(if accent {
                 Color32::WHITE
@@ -578,12 +611,12 @@ fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
     )
     .min_size(Vec2::new(width, 40.0))
     .corner_radius(CornerRadius::same(20))
-    .fill(if accent {
-        ACCENT
+    .truncate();
+    if accent {
+        button.fill(ACCENT)
     } else {
-        Color32::from_rgb(52, 52, 52)
-    })
-    .stroke(Stroke::NONE)
+        button
+    }
 }
 
 impl eframe::App for ReadAlong {
@@ -633,8 +666,7 @@ impl eframe::App for ReadAlong {
                             let close = Button::new(RichText::new("<").color(MUTED))
                                 .min_size(Vec2::new(26.0, 26.0))
                                 .corner_radius(CornerRadius::same(13))
-                                .fill(Color32::from_rgb(48, 48, 48))
-                                .stroke(Stroke::NONE);
+                                .truncate();
                             if ui.add(close).clicked() {
                                 self.sidebar_open = false;
                             }
@@ -649,7 +681,7 @@ impl eframe::App for ReadAlong {
                                 .min_size(Vec2::new(256.0, 40.0))
                                 .corner_radius(CornerRadius::same(20))
                                 .fill(ACCENT)
-                                .stroke(Stroke::NONE);
+                                .truncate();
                         if ui.add(add).clicked() {
                             self.status =
                                 "Drag a PDF onto the window, or paste a path below.".into();
@@ -666,36 +698,37 @@ impl eframe::App for ReadAlong {
                         for pdf in self.library.clone() {
                             ui.horizontal(|ui| {
                                 let current = Path::new(&self.path) == pdf;
-                                let open = Button::new(
-                                    RichText::new(file_name(&pdf))
-                                        .color(if current {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_gray(215)
-                                        })
-                                        .size(13.0),
-                                )
-                                .min_size(Vec2::new(150.0, 26.0))
-                                .corner_radius(CornerRadius::same(8))
-                                .fill(if current {
-                                    Color32::from_rgb(58, 58, 58)
-                                } else {
-                                    Color32::from_rgb(42, 42, 42)
-                                })
-                                .stroke(Stroke::NONE);
-                                if ui.add(open).clicked() {
+                                let mut label = RichText::new(file_name(&pdf))
+                                    .color(if current {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_gray(215)
+                                    })
+                                    .size(13.0);
+                                if current {
+                                    label = label.strong();
+                                }
+                                let open = ui.add_sized(
+                                    Vec2::new(150.0, 26.0),
+                                    Button::new(label)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .truncate(),
+                                );
+                                if open.clicked() {
                                     self.path = pdf.to_string_lossy().into_owned();
                                     self.load();
                                 }
-                                let clear =
-                                    Button::new(RichText::new("clear").color(MUTED).size(11.0))
-                                        .min_size(Vec2::new(52.0, 26.0))
+                                open.on_hover_text(pdf.to_string_lossy());
+                                let clear = ui.add_sized(
+                                    Vec2::new(52.0, 26.0),
+                                    Button::new(RichText::new("Clear").color(MUTED).size(11.0))
                                         .corner_radius(CornerRadius::same(8))
-                                        .fill(Color32::from_rgb(42, 42, 42))
-                                        .stroke(Stroke::NONE);
-                                if ui.add(clear).clicked() {
+                                        .truncate(),
+                                );
+                                if clear.clicked() {
                                     self.clear_cache(&pdf);
                                 }
+                                clear.on_hover_text("Delete cached audio for this PDF");
                             });
                         }
                     }
@@ -714,7 +747,7 @@ impl eframe::App for ReadAlong {
                                 .add(
                                     Button::new("Load")
                                         .corner_radius(CornerRadius::same(10))
-                                        .stroke(Stroke::NONE),
+                                        .truncate(),
                                 )
                                 .clicked()
                             {
@@ -742,8 +775,7 @@ impl eframe::App for ReadAlong {
                                 let open = Button::new(RichText::new(">").color(MUTED))
                                     .min_size(Vec2::new(26.0, 26.0))
                                     .corner_radius(CornerRadius::same(13))
-                                    .fill(Color32::from_rgb(48, 48, 48))
-                                    .stroke(Stroke::NONE);
+                                    .truncate();
                                 if ui.add(open).clicked() {
                                     self.sidebar_open = true;
                                 }
@@ -845,11 +877,11 @@ impl eframe::App for ReadAlong {
                                     continue;
                                 }
                                 let painter = ui.painter_at(rect);
-                                if let Some(texture) =
-                                    self.page_texture(ui.ctx(), page_index, page_width as u32)
-                                {
+                                let textures =
+                                    self.page_texture(ui.ctx(), page_index, page_width as u32);
+                                if let Some((page_texture, _)) = &textures {
                                     painter.image(
-                                        texture.id(),
+                                        page_texture.id(),
                                         rect,
                                         egui::Rect::from_min_max(
                                             egui::pos2(0.0, 0.0),
@@ -858,18 +890,34 @@ impl eframe::App for ReadAlong {
                                         Color32::WHITE,
                                     );
                                 }
+                                let mut highlighted: Option<egui::Rect> = None;
                                 for b in sentence_boxes.iter().filter(|b| b.page == page_index) {
-                                    painter.rect_filled(
-                                        pdf::screen_box(page, *b, rect),
-                                        1.0,
-                                        sentence_fill,
-                                    );
+                                    let box_rect = pdf::screen_box(page, *b, rect);
+                                    painter.rect_filled(box_rect, 1.0, sentence_fill);
+                                    highlighted = Some(match highlighted {
+                                        Some(acc) => acc.union(box_rect),
+                                        None => box_rect,
+                                    });
                                 }
                                 for b in word_boxes.iter().filter(|b| b.page == page_index) {
-                                    painter.rect_filled(
-                                        pdf::screen_box(page, *b, rect),
-                                        1.0,
-                                        word_fill,
+                                    let box_rect = pdf::screen_box(page, *b, rect);
+                                    painter.rect_filled(box_rect, 1.0, word_fill);
+                                    highlighted = Some(match highlighted {
+                                        Some(acc) => acc.union(box_rect),
+                                        None => box_rect,
+                                    });
+                                }
+                                if let (Some(clip), Some((_, ink_texture))) =
+                                    (highlighted, &textures)
+                                {
+                                    painter.with_clip_rect(clip).image(
+                                        ink_texture.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
                                     );
                                 }
                                 ui.add_space(12.0);
@@ -950,12 +998,12 @@ impl eframe::App for ReadAlong {
                                 ))
                                 .min_size(Vec2::new(44.0, 30.0))
                                 .corner_radius(CornerRadius::same(15))
-                                .fill(if selected {
-                                    ACCENT
+                                .truncate();
+                                let button = if selected {
+                                    button.fill(ACCENT)
                                 } else {
-                                    Color32::from_rgb(48, 48, 48)
-                                })
-                                .stroke(Stroke::NONE);
+                                    button
+                                };
                                 if ui.add(button).clicked() {
                                     self.set_speed(rate);
                                 }
@@ -1170,6 +1218,22 @@ mod smoke {
     fn formats_current_and_total_time() {
         assert_eq!(format_time(2.4), "0:02");
         assert_eq!(format_time(65.0), "1:05");
+    }
+
+    #[test]
+    fn ink_mask_keeps_glyph_color_and_drops_paper() {
+        let rgba = [
+            255, 255, 255, 255, // paper
+            0, 0, 0, 255, // black glyph
+            255, 0, 0, 255, // red glyph
+            128, 128, 128, 255, // antialiased edge
+        ];
+        let ink = ink_mask(&rgba);
+        assert_eq!(&ink[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&ink[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&ink[8..12], &[255, 0, 0, 255]);
+        assert!(ink[15] > 0 && ink[15] < 255);
+        assert!(ink[12] < 16, "antialiased black should stay dark");
     }
 
     #[test]
