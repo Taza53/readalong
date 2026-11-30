@@ -11,7 +11,8 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const CHUNK_SIZE: usize = 50;
 
@@ -97,9 +98,16 @@ fn json_quote(value: &str) -> String {
     out
 }
 
+fn fastapi_enabled() -> bool {
+    std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi")
+}
+
+fn fastapi_url() -> String {
+    std::env::var("READALONG_FASTAPI_URL").unwrap_or_else(|_| "http://127.0.0.1:8880".to_string())
+}
+
 fn synthesize_fastapi(text: &str) -> Result<Vec<f32>> {
-    let url = std::env::var("READALONG_FASTAPI_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8880".to_string());
+    let url = fastapi_url();
     let body = format!(
         "{{\"model\":\"kokoro\",\"voice\":\"af_heart\",\"response_format\":\"pcm\",\"stream\":false,\"normalization_options\":{{\"normalize\":false}},\"input\":{}}}",
         json_quote(text)
@@ -120,6 +128,127 @@ fn synthesize_fastapi(text: &str) -> Result<Vec<f32>> {
         .chunks_exact(2)
         .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
         .collect())
+}
+
+fn fastapi_healthy(url: &str) -> bool {
+    ureq::get(&format!("{url}/health"))
+        .timeout(Duration::from_millis(500))
+        .call()
+        .is_ok()
+}
+
+fn fastapi_script() -> PathBuf {
+    std::env::var_os("READALONG_FASTAPI_SCRIPT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/start-fastapi.sh")
+        })
+}
+
+fn fastapi_port(url: &str) -> Option<String> {
+    let authority = url.split("://").nth(1)?.split('/').next()?;
+    let (_, port) = authority.rsplit_once(':')?;
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then(|| port.to_string())
+}
+
+fn wait_for_fastapi(url: &str, child: &mut Child, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if fastapi_healthy(url) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(anyhow!(
+                "Kokoro-FastAPI launcher exited before becoming healthy: {status}"
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "Kokoro-FastAPI did not become healthy within {:?}",
+                timeout
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn ensure_fastapi() -> Result<()> {
+    if !fastapi_enabled() {
+        return Ok(());
+    }
+    let url = fastapi_url();
+    if fastapi_healthy(&url) {
+        return Ok(());
+    }
+
+    let pidfile = data_dir().join("fastapi.pid");
+    if let Ok(pid) = fs::read_to_string(&pidfile) {
+        let pid = pid.trim();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if is_fastapi_pid(pid, &cmdline) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                if fastapi_healthy(&url) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            return Err(anyhow!(
+                "Kokoro-FastAPI launcher is running but {url} is not healthy"
+            ));
+        }
+        let _ = fs::remove_file(&pidfile);
+    }
+
+    let script = fastapi_script();
+    ensure!(
+        script.is_file(),
+        "Kokoro-FastAPI launcher not found at {}; set READALONG_FASTAPI_SCRIPT",
+        script.display()
+    );
+    let mut command = Command::new("bash");
+    command
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if let Some(port) = fastapi_port(&url) {
+        command.env("PORT", port);
+    }
+    eprintln!("Starting Kokoro-FastAPI at {url}");
+    let mut child = command
+        .spawn()
+        .context("Could not start Kokoro-FastAPI launcher")?;
+    if let Err(e) = wait_for_fastapi(&url, &mut child, Duration::from_secs(60)) {
+        let _ = child.kill();
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn stop_fastapi() {
+    if !fastapi_enabled() {
+        return;
+    }
+    let pidfile = data_dir().join("fastapi.pid");
+    let Ok(pid) = fs::read_to_string(&pidfile) else {
+        return;
+    };
+    let pid = pid.trim();
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !is_fastapi_pid(pid, &cmdline) {
+        let _ = fs::remove_file(&pidfile);
+        return;
+    }
+    let _ = Command::new("kill").arg("-TERM").arg(pid).status();
+    let _ = fs::remove_file(&pidfile);
+}
+
+fn is_fastapi_pid(pid: &str, cmdline: &[u8]) -> bool {
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let cmdline = String::from_utf8_lossy(cmdline).replace('\0', " ");
+    cmdline.contains("start-fastapi.sh") || cmdline.contains("uvicorn api.src.main:app")
 }
 
 struct Resources {
@@ -146,8 +275,7 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let lexicon = fa.join("lexicon-readalong.txt");
     phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &overrides)?;
 
-    let fastapi = std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi");
-    let tts = if fastapi {
+    let tts = if fastapi_enabled() {
         None
     } else {
         let tts_config = OfflineTtsConfig {
@@ -338,6 +466,7 @@ pub fn prepare(
             continue;
         }
 
+        ensure_fastapi()?;
         if resources.is_none() {
             resources = Some(create_resources(sentences)?);
         }
@@ -406,7 +535,7 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     "readalong-audio-cache-v3-chunked".hash(&mut hasher);
     pdf_id(pdf).hash(&mut hasher);
     // Audio differs per backend, so never reuse one backend's cache for another.
-    if std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi") {
+    if fastapi_enabled() {
         "kokoro-fastapi-af_heart".hash(&mut hasher);
     } else {
         "kokoro-multi-lang-v1_1".hash(&mut hasher);
@@ -802,6 +931,24 @@ mod tests {
         );
         assert_eq!((words[1].start, words[1].end), (0.3, 0.7));
         assert_eq!((words[2].start, words[2].end), (0.7, 1.0));
+    }
+
+    #[test]
+    fn only_stops_the_readalong_fastapi_launcher() {
+        let launcher = b"/bin/bash\0scripts/start-fastapi.sh\0";
+        let uvicorn = b"python\0-m\0uvicorn\0api.src.main:app\0";
+        assert!(is_fastapi_pid("1234", launcher));
+        assert!(is_fastapi_pid("1234", uvicorn));
+        assert!(!is_fastapi_pid("1234", b"python\0-m\0http.server\0"));
+        assert!(!is_fastapi_pid("12x4", launcher));
+        assert!(!is_fastapi_pid("", launcher));
+    }
+
+    #[test]
+    fn reads_fastapi_port_from_url() {
+        assert_eq!(fastapi_port("http://127.0.0.1:8880"), Some("8880".into()));
+        assert_eq!(fastapi_port("http://127.0.0.1:9000/"), Some("9000".into()));
+        assert_eq!(fastapi_port("http://127.0.0.1"), None);
     }
 
     #[test]

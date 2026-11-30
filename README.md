@@ -52,6 +52,8 @@ scripts/start-fastapi.sh
 READALONG_TTS=fastapi cargo run --release -- /path/to/book.pdf
 ```
 
+When a sentence needs synthesis, ReadAlong starts `scripts/start-fastapi.sh` if
+the service is not already healthy, and stops its launcher on exit.
 `READALONG_FASTAPI_URL` overrides `http://127.0.0.1:8880`. Alignment, caching and
 speed control are unchanged, but audio is cached separately per backend. Without
 `READALONG_TTS`, the app uses local Kokoro v1.1 on CPU and stays fully offline.
