@@ -676,7 +676,7 @@ impl eframe::App for ReadAlong {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new("Drop a PDF onto the window, or paste a path below.")
+                            RichText::new("Drop a PDF here, or paste its path below.")
                                 .color(MUTED)
                                 .size(12.0),
                         );
