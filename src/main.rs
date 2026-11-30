@@ -536,10 +536,10 @@ impl ReadAlong {
             return (Vec::new(), Vec::new());
         };
         let base = sentence.start_byte;
-        let all = document.boxes(base, base + sentence.text.len());
+        let all = merge_line_boxes(&document.boxes(base, base + sentence.text.len()));
         let current = word
             .and_then(|i| sentence.words.get(i))
-            .map(|w| document.boxes(base + w.start_byte, base + w.end_byte))
+            .map(|w| merge_line_boxes(&document.boxes(base + w.start_byte, base + w.end_byte)))
             .unwrap_or_default();
         (all, current)
     }
@@ -601,6 +601,33 @@ impl ReadAlong {
         self.textures.insert(page, textures.clone());
         Some(textures)
     }
+}
+
+/// Collapses glyph boxes on the same PDF line into one strip, including spaces.
+fn merge_line_boxes(boxes: &[CharBox]) -> Vec<CharBox> {
+    let mut lines: Vec<(usize, f32, f32, CharBox)> = Vec::new();
+    for &b in boxes {
+        let center = (b.bottom + b.top) * 0.5;
+        let tolerance = ((b.top - b.bottom).abs() * 0.6).max(1.5);
+        if let Some((_, line_center, line_tolerance, merged)) =
+            lines
+                .iter_mut()
+                .find(|(page, line_center, line_tolerance, _)| {
+                    *page == b.page
+                        && (center - *line_center).abs() <= line_tolerance.max(tolerance)
+                })
+        {
+            merged.left = merged.left.min(b.left);
+            merged.right = merged.right.max(b.right);
+            merged.bottom = merged.bottom.min(b.bottom);
+            merged.top = merged.top.max(b.top);
+            *line_center = (*line_center + center) * 0.5;
+            *line_tolerance = line_tolerance.max(tolerance);
+        } else {
+            lines.push((b.page, center, tolerance, b));
+        }
+    }
+    lines.into_iter().map(|(_, _, _, b)| b).collect()
 }
 
 /// Turns a white PDF page into a transparent layer containing only the ink.
@@ -1011,7 +1038,11 @@ impl eframe::App for ReadAlong {
                                 let mut highlighted: Option<egui::Rect> = None;
                                 for b in sentence_boxes.iter().filter(|b| b.page == page_index) {
                                     let box_rect = pdf::screen_box(page, *b, rect);
-                                    painter.rect_filled(box_rect, 1.0, sentence_fill);
+                                    painter.rect_filled(
+                                        box_rect.expand2(Vec2::new(3.0, 2.0)),
+                                        4.0,
+                                        sentence_fill,
+                                    );
                                     highlighted = Some(match highlighted {
                                         Some(acc) => acc.union(box_rect),
                                         None => box_rect,
@@ -1019,7 +1050,11 @@ impl eframe::App for ReadAlong {
                                 }
                                 for b in word_boxes.iter().filter(|b| b.page == page_index) {
                                     let box_rect = pdf::screen_box(page, *b, rect);
-                                    painter.rect_filled(box_rect, 1.0, word_fill);
+                                    painter.rect_filled(
+                                        box_rect.expand2(Vec2::new(3.0, 2.0)),
+                                        3.0,
+                                        word_fill,
+                                    );
                                     highlighted = Some(match highlighted {
                                         Some(acc) => acc.union(box_rect),
                                         None => box_rect,
@@ -1342,6 +1377,36 @@ mod smoke {
         assert!(should_stop_playback(false, true, false));
         assert!(should_stop_playback(false, false, true));
         assert!(!should_stop_playback(false, false, false));
+    }
+
+    fn glyph(page: usize, left: f32, bottom: f32, right: f32, top: f32) -> CharBox {
+        CharBox {
+            page,
+            left,
+            bottom,
+            right,
+            top,
+        }
+    }
+
+    #[test]
+    fn merges_glyphs_on_one_line_into_one_strip() {
+        let merged = merge_line_boxes(&[
+            glyph(0, 0.0, 10.0, 5.0, 18.0),
+            glyph(0, 8.0, 10.0, 13.0, 18.0),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].left, merged[0].right), (0.0, 13.0));
+    }
+
+    #[test]
+    fn keeps_wrapped_lines_separate() {
+        let merged = merge_line_boxes(&[
+            glyph(0, 0.0, 20.0, 5.0, 28.0),
+            glyph(0, 0.0, 38.0, 5.0, 46.0),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].bottom < merged[1].bottom);
     }
 
     #[test]
