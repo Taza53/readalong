@@ -13,12 +13,27 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const CHUNK_SIZE: usize = 50;
+
+#[derive(Clone)]
 pub struct Book {
     pub sentences: Vec<TimedSentence>,
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub duration: f32,
     pub cached: bool,
+}
+
+pub enum PrepareEvent {
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    Chunk {
+        book: Book,
+        done: usize,
+        total: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -107,17 +122,13 @@ fn synthesize_fastapi(text: &str) -> Result<Vec<f32>> {
         .collect())
 }
 
-pub fn prepare(
-    pdf: &Path,
-    sentences: &[(String, usize)],
-    mut progress: impl FnMut(usize, usize),
-) -> Result<Book> {
-    let started = std::time::Instant::now();
-    if let Some(book) = load_cached(pdf, sentences) {
-        progress(sentences.len(), sentences.len());
-        return Ok(book);
-    }
+struct Resources {
+    phonemizer: Phonemizer,
+    tts: Option<OfflineTts>,
+    aligner: ForcedAligner,
+}
 
+fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let dir = model_dir();
     let kokoro = dir.join("kokoro-multi-lang-v1_1");
     let fa = dir.join("english-mfa-v3.1.0");
@@ -185,21 +196,47 @@ pub fn prepare(
         ..Default::default()
     };
     let aligner = ForcedAligner::create(&fa_config).context("Could not create forced aligner")?;
+    Ok(Resources {
+        phonemizer,
+        tts,
+        aligner,
+    })
+}
 
-    let mut tts_time = std::time::Duration::ZERO;
-    let mut align_time = std::time::Duration::ZERO;
+fn append_chunk(book: &mut Book, chunk: Book) {
+    if book.samples.is_empty() {
+        book.sample_rate = chunk.sample_rate;
+    }
+    book.duration += chunk.duration;
+    book.sentences.extend(chunk.sentences);
+    book.samples.extend_from_slice(&chunk.samples);
+    book.cached &= chunk.cached;
+}
 
-    let mut book = Book {
+#[allow(clippy::too_many_arguments)]
+fn synthesize_chunk(
+    sentences: &[(String, usize)],
+    first_done: usize,
+    total: usize,
+    base_duration: f32,
+    phonemizer: &mut Phonemizer,
+    tts: Option<&OfflineTts>,
+    aligner: &ForcedAligner,
+    tts_time: &mut std::time::Duration,
+    align_time: &mut std::time::Duration,
+    emit: &mut impl FnMut(PrepareEvent),
+) -> Result<Book> {
+    let mut chunk = Book {
         sentences: Vec::new(),
         samples: Vec::new(),
-        sample_rate: tts.as_ref().map_or(24_000, |tts| tts.sample_rate() as u32),
+        sample_rate: tts.map_or(24_000, |tts| tts.sample_rate() as u32),
         duration: 0.0,
         cached: false,
     };
 
     for (i, (text, start_byte)) in sentences.iter().enumerate() {
         let sentence_started = std::time::Instant::now();
-        let (samples, rate) = if let Some(tts) = &tts {
+        let (samples, rate) = if let Some(tts) = tts {
             let generation = GenerationConfig {
                 sid: 0,
                 phoneme_codepoints: Some(vec![phonemizer.phonemes(text)]),
@@ -207,12 +244,16 @@ pub fn prepare(
             };
             let audio = tts
                 .generate_with_config(text, &generation, None::<fn(&[f32], f32) -> bool>)
-                .with_context(|| format!("Kokoro failed on sentence {i}"))?;
+                .with_context(|| format!("Kokoro failed on sentence {}", first_done + i))?;
             (audio.samples().to_vec(), audio.sample_rate())
         } else {
-            (synthesize_fastapi(text)?, 24_000)
+            (
+                synthesize_fastapi(text)
+                    .with_context(|| format!("FastAPI failed on sentence {}", first_done + i))?,
+                24_000,
+            )
         };
-        tts_time += sentence_started.elapsed();
+        *tts_time += sentence_started.elapsed();
         let align_started = std::time::Instant::now();
         let duration = samples.len() as f32 / rate as f32;
 
@@ -224,35 +265,109 @@ pub fn prepare(
             .join(" ");
         let stream = aligner.create_stream();
         stream.accept_waveform(rate, &samples);
-        let intervals = aligner
-            .compute(&stream, &align_text)
-            .with_context(|| format!("Forced alignment failed on sentence {i}"))?
-            .tiers
-            .into_iter()
-            .find(|tier| tier.name == "words")
-            .map(|tier| tier.intervals)
-            .unwrap_or_default();
-        align_time += align_started.elapsed();
+        let intervals = match aligner.compute(&stream, &align_text) {
+            Some(result) => result
+                .tiers
+                .into_iter()
+                .find(|tier| tier.name == "words")
+                .map(|tier| tier.intervals)
+                .unwrap_or_default(),
+            None => {
+                let snippet: String = text.chars().take(60).collect();
+                eprintln!(
+                    "Forced alignment failed on sentence {} ({snippet}); using even word timing",
+                    first_done + i
+                );
+                Vec::new()
+            }
+        };
+        *align_time += align_started.elapsed();
 
         let words = align_words(&word_spans(text), &spoken, &intervals, duration);
-        let start = book.duration;
-        book.duration += duration;
-        book.sentences.push(TimedSentence {
+        let start = base_duration + chunk.duration;
+        chunk.duration += duration;
+        chunk.sentences.push(TimedSentence {
             text: text.clone(),
             words,
             start,
             start_byte: *start_byte,
         });
-        book.samples.extend_from_slice(&samples);
-        progress(i + 1, sentences.len());
+        chunk.samples.extend_from_slice(&samples);
+        emit(PrepareEvent::Progress {
+            done: first_done + i + 1,
+            total,
+        });
+    }
+    Ok(chunk)
+}
+
+pub fn prepare(
+    pdf: &Path,
+    sentences: &[(String, usize)],
+    mut emit: impl FnMut(PrepareEvent),
+) -> Result<Book> {
+    let started = std::time::Instant::now();
+    let total = sentences.len();
+    let mut book = Book {
+        sentences: Vec::new(),
+        samples: Vec::new(),
+        sample_rate: 24_000,
+        duration: 0.0,
+        cached: true,
+    };
+    if total == 0 {
+        return Ok(book);
     }
 
-    if let Err(e) = save_cache(pdf, sentences, &book) {
-        eprintln!("Audio cache was not saved: {e:#}");
+    let mut resources: Option<Resources> = None;
+    let mut tts_time = std::time::Duration::ZERO;
+    let mut align_time = std::time::Duration::ZERO;
+    let mut done = 0;
+
+    for chunk_sentences in sentences.chunks(CHUNK_SIZE) {
+        if let Some(chunk) = load_cached(pdf, chunk_sentences) {
+            done += chunk.sentences.len();
+            emit(PrepareEvent::Progress { done, total });
+            emit(PrepareEvent::Chunk {
+                book: chunk.clone(),
+                done,
+                total,
+            });
+            append_chunk(&mut book, chunk);
+            continue;
+        }
+
+        if resources.is_none() {
+            resources = Some(create_resources(sentences)?);
+        }
+        let res = resources.as_mut().unwrap();
+        let chunk = synthesize_chunk(
+            chunk_sentences,
+            done,
+            total,
+            book.duration,
+            &mut res.phonemizer,
+            res.tts.as_ref(),
+            &res.aligner,
+            &mut tts_time,
+            &mut align_time,
+            &mut emit,
+        )?;
+        done += chunk.sentences.len();
+        if let Err(e) = save_cache(pdf, chunk_sentences, &chunk) {
+            eprintln!("Audio cache was not saved: {e:#}");
+        }
+        emit(PrepareEvent::Chunk {
+            book: chunk.clone(),
+            done,
+            total,
+        });
+        append_chunk(&mut book, chunk);
     }
+
     eprintln!(
         "prepared {} sentences in {:?} (tts {:?}, align {:?})",
-        sentences.len(),
+        total,
         started.elapsed(),
         tts_time,
         align_time
@@ -279,7 +394,7 @@ fn cache_dir_for(pdf: &Path) -> PathBuf {
 
 fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    "readalong-audio-cache-v2".hash(&mut hasher);
+    "readalong-audio-cache-v3-chunked".hash(&mut hasher);
     pdf_id(pdf).hash(&mut hasher);
     // Audio differs per backend, so never reuse one backend's cache for another.
     if std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi") {
@@ -681,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn fills_all_words_when_alignment_fails() {
+        let text = "Hello world again";
+        let spoken = [
+            ("hello".to_string(), 0),
+            ("world".to_string(), 1),
+            ("again".to_string(), 2),
+        ];
+        let words = align_words(&word_spans(text), &spoken, &[], 1.5);
+        assert_eq!(words.len(), 3);
+        assert_eq!((words[0].start, words[0].end), (0.0, 0.5));
+        assert_eq!((words[2].start, words[2].end), (1.0, 1.5));
+        assert!(words.iter().all(|word| word.end > word.start));
+    }
+
+    #[test]
     fn groups_spoken_words_under_one_display_word() {
         let text = "MST374 OK";
         let spoken = [
@@ -756,6 +886,75 @@ mod tests {
             ),
             (0.1, 0.9)
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn caches_chunks_with_absolute_starts() {
+        let pdf = Path::new("book.pdf");
+        let first_sentences = [("First.".into(), 0usize)];
+        let second_sentences = [("Second.".into(), 7usize)];
+        let word = |start_byte: usize, end_byte: usize, start: f32, end: f32| TimedWord {
+            start_byte,
+            end_byte,
+            start,
+            end,
+        };
+        let first = Book {
+            sentences: vec![TimedSentence {
+                text: "First.".into(),
+                words: vec![word(0, 5, 0.0, 0.5)],
+                start: 0.0,
+                start_byte: 0,
+            }],
+            samples: vec![0.0],
+            sample_rate: 24_000,
+            duration: 0.5,
+            cached: false,
+        };
+        let second = Book {
+            sentences: vec![TimedSentence {
+                text: "Second.".into(),
+                words: vec![word(7, 13, 0.5, 1.0)],
+                start: 0.5,
+                start_byte: 7,
+            }],
+            samples: vec![0.5],
+            sample_rate: 24_000,
+            duration: 0.5,
+            cached: false,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-chunk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        save_cache_in(&dir, pdf, &first_sentences, &first).unwrap();
+        save_cache_in(&dir, pdf, &second_sentences, &second).unwrap();
+
+        let mut combined = Book {
+            sentences: Vec::new(),
+            samples: Vec::new(),
+            sample_rate: 24_000,
+            duration: 0.0,
+            cached: true,
+        };
+        append_chunk(
+            &mut combined,
+            load_cached_from(&dir, pdf, &first_sentences).unwrap(),
+        );
+        append_chunk(
+            &mut combined,
+            load_cached_from(&dir, pdf, &second_sentences).unwrap(),
+        );
+        assert_eq!(combined.sentences.len(), 2);
+        assert_eq!(combined.sentences[1].start, 0.5);
+        assert_eq!(combined.duration, 1.0);
+        assert_eq!(combined.samples.len(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 

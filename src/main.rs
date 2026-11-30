@@ -79,6 +79,11 @@ fn file_name(path: &Path) -> String {
 
 enum PrepareMsg {
     Progress(usize, usize),
+    Chunk {
+        book: Book,
+        done: usize,
+        total: usize,
+    },
     Done(Result<Book, String>),
 }
 
@@ -93,6 +98,8 @@ struct ReadAlong {
     textures: HashMap<usize, (egui::TextureHandle, egui::TextureHandle)>,
     texture_width: u32,
     play_audio: Vec<f32>,
+    source_starts: Vec<f32>,
+    position_offset: f32,
     playback_rate: u32,
     device: Option<MixerDeviceSink>,
     player: Option<Player>,
@@ -148,6 +155,8 @@ impl ReadAlong {
             textures: HashMap::new(),
             texture_width: 0,
             play_audio: Vec::new(),
+            source_starts: Vec::new(),
+            position_offset: 0.0,
             playback_rate,
             device,
             player,
@@ -181,6 +190,8 @@ impl ReadAlong {
         self.document = None;
         self.textures.clear();
         self.play_audio.clear();
+        self.source_starts.clear();
+        self.position_offset = 0.0;
         self.player_loaded = false;
         self.playing = false;
         let pdfium = match pdf::pdfium() {
@@ -219,11 +230,86 @@ impl ReadAlong {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
-            let result = voice::prepare(&path, &sentences, |done, total| {
-                let _ = tx.send(PrepareMsg::Progress(done, total));
+            let result = voice::prepare(&path, &sentences, |event| match event {
+                voice::PrepareEvent::Progress { done, total } => {
+                    let _ = tx.send(PrepareMsg::Progress(done, total));
+                }
+                voice::PrepareEvent::Chunk { book, done, total } => {
+                    let _ = tx.send(PrepareMsg::Chunk { book, done, total });
+                }
             });
             let _ = tx.send(PrepareMsg::Done(result.map_err(|e| format!("{e:#}"))));
         });
+    }
+
+    fn add_chunk(&mut self, chunk: Book, done: usize, total: usize) {
+        let path = PathBuf::from(&self.path);
+        let sentences: Vec<(String, usize)> = chunk
+            .sentences
+            .iter()
+            .map(|s| (s.text.clone(), s.start_byte))
+            .collect();
+        let mut samples = chunk.samples.clone();
+        let mut note = String::new();
+        if (self.speed - 1.0).abs() >= 0.01 {
+            match voice::stretched_audio(
+                &path,
+                &sentences,
+                &chunk.samples,
+                chunk.sample_rate,
+                self.speed,
+            ) {
+                Ok(stretched) => samples = stretched,
+                Err(e) => {
+                    note.push_str(" (speed reverted)");
+                    self.speed = 1.0;
+                    eprintln!("Pitch-preserving speed unavailable: {e:#}");
+                }
+            }
+        }
+        let play = if chunk.sample_rate == self.playback_rate {
+            samples
+        } else {
+            resample(&samples, chunk.sample_rate, self.playback_rate)
+        };
+
+        if let Some(book) = self.book.as_mut() {
+            let start = self.play_audio.len() as f32 / self.playback_rate as f32;
+            self.play_audio.extend_from_slice(&play);
+            if let Some(player) = &self.player {
+                player.append(SamplesBuffer::new(
+                    NonZero::new(1).unwrap(),
+                    NonZero::new(self.playback_rate).unwrap(),
+                    play,
+                ));
+            }
+            self.source_starts.push(start);
+            book.cached &= chunk.cached;
+            book.duration += chunk.duration;
+            book.sentences.extend(chunk.sentences);
+            book.samples.extend(chunk.samples);
+        } else {
+            self.book = Some(chunk.clone());
+            self.play_audio = play.clone();
+            self.position_offset = 0.0;
+            self.source_starts.clear();
+            self.source_starts.push(0.0);
+            if let Some(player) = &self.player {
+                player.append(SamplesBuffer::new(
+                    NonZero::new(1).unwrap(),
+                    NonZero::new(self.playback_rate).unwrap(),
+                    play,
+                ));
+                player.pause();
+            }
+            self.player_loaded = true;
+            self.playing = false;
+        }
+        self.status = format!(
+            "Ready: {} sentences (generating {done}/{total}){note}",
+            done
+        );
+        eprintln!("audio ready: {done}/{total} sentences");
     }
 
     fn poll(&mut self) {
@@ -234,8 +320,16 @@ impl ReadAlong {
         for msg in messages {
             match msg {
                 PrepareMsg::Progress(done, total) => {
-                    self.status = format!("Synthesizing and aligning: {done}/{total}");
+                    if let Some(book) = &self.book {
+                        self.status = format!(
+                            "Ready: {} sentences (generating {done}/{total})",
+                            book.sentences.len()
+                        );
+                    } else {
+                        self.status = format!("Synthesizing and aligning: {done}/{total}");
+                    }
                 }
+                PrepareMsg::Chunk { book, done, total } => self.add_chunk(book, done, total),
                 PrepareMsg::Done(Ok(book)) => {
                     let mut note = String::new();
                     if self.limit.is_some() {
@@ -244,38 +338,40 @@ impl ReadAlong {
                     if book.cached {
                         note.push_str(" (cached)");
                     }
-                    let path = PathBuf::from(&self.path);
-                    let sentences: Vec<(String, usize)> = book
-                        .sentences
-                        .iter()
-                        .map(|s| (s.text.clone(), s.start_byte))
-                        .collect();
-                    let mut samples = book.samples.clone();
-                    if (self.speed - 1.0).abs() >= 0.01 {
-                        match voice::stretched_audio(
-                            &path,
-                            &sentences,
-                            &book.samples,
-                            book.sample_rate,
-                            self.speed,
-                        ) {
-                            Ok(stretched) => samples = stretched,
-                            Err(e) => {
-                                note.push_str(" (speed reverted)");
-                                self.speed = 1.0;
-                                eprintln!("Pitch-preserving speed unavailable: {e:#}");
+                    if self.book.is_none() {
+                        let path = PathBuf::from(&self.path);
+                        let sentences: Vec<(String, usize)> = book
+                            .sentences
+                            .iter()
+                            .map(|s| (s.text.clone(), s.start_byte))
+                            .collect();
+                        let mut samples = book.samples.clone();
+                        if (self.speed - 1.0).abs() >= 0.01 {
+                            match voice::stretched_audio(
+                                &path,
+                                &sentences,
+                                &book.samples,
+                                book.sample_rate,
+                                self.speed,
+                            ) {
+                                Ok(stretched) => samples = stretched,
+                                Err(e) => {
+                                    note.push_str(" (speed reverted)");
+                                    self.speed = 1.0;
+                                    eprintln!("Pitch-preserving speed unavailable: {e:#}");
+                                }
                             }
+                        }
+                        if let Some(handle) = &self.device {
+                            self.playback_rate = handle.config().sample_rate().get();
+                            self.play_audio = if book.sample_rate == self.playback_rate {
+                                samples
+                            } else {
+                                resample(&samples, book.sample_rate, self.playback_rate)
+                            };
                         }
                     }
                     self.status = format!("Ready: {} sentences{}", book.sentences.len(), note);
-                    if let Some(handle) = &self.device {
-                        self.playback_rate = handle.config().sample_rate().get();
-                        self.play_audio = if book.sample_rate == self.playback_rate {
-                            samples
-                        } else {
-                            resample(&samples, book.sample_rate, self.playback_rate)
-                        };
-                    }
                     self.book = Some(book);
                     self.receiver = None;
                     self.last_scrolled = None;
@@ -289,10 +385,17 @@ impl ReadAlong {
     }
 
     fn position(&self) -> f32 {
-        self.player
-            .as_ref()
-            .map(|p| p.get_pos().as_secs_f32())
-            .unwrap_or(0.0)
+        let Some(player) = &self.player else {
+            return 0.0;
+        };
+        let index = self
+            .source_starts
+            .len()
+            .saturating_sub(player.len())
+            .min(self.source_starts.len().saturating_sub(1));
+        self.position_offset
+            + self.source_starts.get(index).copied().unwrap_or(0.0)
+            + player.get_pos().as_secs_f32()
     }
 
     fn set_speed(&mut self, speed: f32) {
@@ -339,17 +442,20 @@ impl ReadAlong {
         if self.play_audio.is_empty() {
             return;
         }
-        if !self.player_loaded || player.empty() {
-            player.append(SamplesBuffer::new(
-                NonZero::new(1).unwrap(),
-                NonZero::new(self.playback_rate).unwrap(),
-                self.play_audio.clone(),
-            ));
-            player.pause();
-            self.player_loaded = true;
-        }
-        let seconds = seek_position(seconds.max(0.0), self.speed);
-        let _ = player.try_seek(seconds);
+        let elapsed = seek_position(seconds.max(0.0), self.speed).as_secs_f32();
+        let start = (elapsed * self.playback_rate as f32) as usize;
+        let start = start.min(self.play_audio.len());
+        player.stop();
+        player.append(SamplesBuffer::new(
+            NonZero::new(1).unwrap(),
+            NonZero::new(self.playback_rate).unwrap(),
+            self.play_audio[start..].to_vec(),
+        ));
+        player.pause();
+        self.position_offset = elapsed;
+        self.source_starts.clear();
+        self.source_starts.push(0.0);
+        self.player_loaded = true;
         player.play();
         self.playing = true;
     }
@@ -383,6 +489,8 @@ impl ReadAlong {
         }
         self.playing = false;
         self.player_loaded = false;
+        self.source_starts.clear();
+        self.position_offset = 0.0;
     }
 
     fn close_document(&mut self) {
@@ -636,7 +744,7 @@ impl eframe::App for ReadAlong {
         if self.playing {
             if let Some(book) = &self.book {
                 if self.position() >= book.duration / self.speed - 0.01
-                    || self.player.as_ref().is_some_and(|p| p.empty())
+                    || (self.receiver.is_none() && self.player.as_ref().is_some_and(|p| p.empty()))
                 {
                     self.stop();
                 }
@@ -1296,7 +1404,7 @@ mod smoke {
             .collect();
         println!("extracted {} chars from {path}", document.text.len());
         sentences.truncate(limit);
-        let book = voice::prepare(Path::new(&path), &sentences, |_, _| {}).unwrap();
+        let book = voice::prepare(Path::new(&path), &sentences, |_| {}).unwrap();
         println!(
             "sample rate: {}, duration: {:.2}s, sentences: {}",
             book.sample_rate,

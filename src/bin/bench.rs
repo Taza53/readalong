@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
 
     let backend = std::env::var("READALONG_PROVIDER").unwrap_or_else(|_| "cpu".to_string());
     let started = Instant::now();
-    let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_, _| {})?;
+    let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_| {})?;
     let wall = started.elapsed().as_secs_f64();
 
     let mut nan = 0usize;
