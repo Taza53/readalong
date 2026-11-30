@@ -3255,6 +3255,7 @@ dependencies = [
  "pdfium-render",
  "rodio",
  "sherpa-onnx",
+ "ureq",
 ]
 
 [[package]]

@@ -1,0 +1,62 @@
+#![allow(dead_code)]
+
+#[path = "../phonemes.rs"]
+mod phonemes;
+#[path = "../text.rs"]
+mod text;
+#[path = "../voice.rs"]
+mod voice;
+
+use std::path::Path;
+use std::time::Instant;
+
+fn main() -> anyhow::Result<()> {
+    let corpus = std::fs::read_to_string("benches/corpus.txt")?;
+    let mut sentences = Vec::new();
+    let mut offset = 0usize;
+    for line in corpus
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        sentences.push((line.to_string(), offset));
+        offset += line.len() + 1;
+    }
+
+    let backend = std::env::var("READALONG_PROVIDER").unwrap_or_else(|_| "cpu".to_string());
+    let started = Instant::now();
+    let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_, _| {})?;
+    let wall = started.elapsed().as_secs_f64();
+
+    let mut nan = 0usize;
+    let mut inf = 0usize;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &sample in &book.samples {
+        if sample.is_nan() {
+            nan += 1;
+        } else if sample.is_infinite() {
+            inf += 1;
+        } else {
+            min = min.min(sample);
+            max = max.max(sample);
+        }
+    }
+    let rms = (book
+        .samples
+        .iter()
+        .filter(|sample| sample.is_finite())
+        .map(|sample| (*sample as f64) * (*sample as f64))
+        .sum::<f64>()
+        / book.samples.len() as f64)
+        .sqrt();
+
+    println!(
+        "{backend},{},{:.3},{},{},{nan},{inf},{min:.4},{max:.4},{rms:.4},{wall:.3}",
+        book.sentences.len(),
+        book.duration,
+        book.samples.len(),
+        book.sample_rate
+    );
+    Ok(())
+}

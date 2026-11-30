@@ -9,7 +9,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -65,11 +65,54 @@ fn require(dir: &Path, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn json_quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn synthesize_fastapi(text: &str) -> Result<Vec<f32>> {
+    let url = std::env::var("READALONG_FASTAPI_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8880".to_string());
+    let body = format!(
+        "{{\"model\":\"kokoro\",\"voice\":\"af_heart\",\"response_format\":\"pcm\",\"stream\":false,\"normalization_options\":{{\"normalize\":false}},\"input\":{}}}",
+        json_quote(text)
+    );
+    let response = ureq::post(&format!("{url}/v1/audio/speech"))
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+        .with_context(|| {
+            format!("Kokoro-FastAPI unreachable at {url}; start scripts/start-fastapi.sh")
+        })?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .context("Could not read PCM audio from Kokoro-FastAPI")?;
+    ensure!(bytes.len() % 2 == 0, "PCM audio has an odd byte count");
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
+        .collect())
+}
+
 pub fn prepare(
     pdf: &Path,
     sentences: &[(String, usize)],
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Book> {
+    let started = std::time::Instant::now();
     if let Some(book) = load_cached(pdf, sentences) {
         progress(sentences.len(), sentences.len());
         return Ok(book);
@@ -92,38 +135,49 @@ pub fn prepare(
     let lexicon = fa.join("lexicon-readalong.txt");
     phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &overrides)?;
 
-    let tts_config = OfflineTtsConfig {
-        model: sherpa_onnx::OfflineTtsModelConfig {
-            kokoro: OfflineTtsKokoroModelConfig {
-                model: Some(
-                    require(&kokoro, "model.onnx")?
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                voices: Some(
-                    require(&kokoro, "voices.bin")?
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                tokens: Some(
-                    require(&kokoro, "tokens.txt")?
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                lexicon: Some(
-                    require(&kokoro, "lexicon-us-en.txt")?
-                        .to_string_lossy()
-                        .into_owned(),
+    let fastapi = std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi");
+    let tts = if fastapi {
+        None
+    } else {
+        let tts_config = OfflineTtsConfig {
+            model: sherpa_onnx::OfflineTtsModelConfig {
+                kokoro: OfflineTtsKokoroModelConfig {
+                    model: Some(
+                        require(&kokoro, "model.onnx")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    voices: Some(
+                        require(&kokoro, "voices.bin")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    tokens: Some(
+                        require(&kokoro, "tokens.txt")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    lexicon: Some(
+                        require(&kokoro, "lexicon-us-en.txt")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    ..Default::default()
+                },
+                num_threads: std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(i32::MAX as usize) as i32),
+                provider: Some(
+                    std::env::var("READALONG_PROVIDER").unwrap_or_else(|_| "cpu".to_string()),
                 ),
                 ..Default::default()
             },
-            num_threads: std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(i32::MAX as usize) as i32),
             ..Default::default()
-        },
-        ..Default::default()
+        };
+        let tts_create = std::time::Instant::now();
+        let tts = OfflineTts::create(&tts_config).context("Could not create Kokoro TTS")?;
+        eprintln!("tts create: {:?}", tts_create.elapsed());
+        Some(tts)
     };
-    let tts = OfflineTts::create(&tts_config).context("Could not create Kokoro TTS")?;
 
     let fa_config = ForcedAlignerConfig {
         model_dir: Some(fa.to_string_lossy().into_owned()),
@@ -132,25 +186,35 @@ pub fn prepare(
     };
     let aligner = ForcedAligner::create(&fa_config).context("Could not create forced aligner")?;
 
+    let mut tts_time = std::time::Duration::ZERO;
+    let mut align_time = std::time::Duration::ZERO;
+
     let mut book = Book {
         sentences: Vec::new(),
         samples: Vec::new(),
-        sample_rate: tts.sample_rate() as u32,
+        sample_rate: tts.as_ref().map_or(24_000, |tts| tts.sample_rate() as u32),
         duration: 0.0,
         cached: false,
     };
 
     for (i, (text, start_byte)) in sentences.iter().enumerate() {
-        let generation = GenerationConfig {
-            sid: 0,
-            phoneme_codepoints: Some(vec![phonemizer.phonemes(text)]),
-            ..Default::default()
+        let sentence_started = std::time::Instant::now();
+        let (samples, rate) = if let Some(tts) = &tts {
+            let generation = GenerationConfig {
+                sid: 0,
+                phoneme_codepoints: Some(vec![phonemizer.phonemes(text)]),
+                ..Default::default()
+            };
+            let audio = tts
+                .generate_with_config(text, &generation, None::<fn(&[f32], f32) -> bool>)
+                .with_context(|| format!("Kokoro failed on sentence {i}"))?;
+            (audio.samples().to_vec(), audio.sample_rate())
+        } else {
+            (synthesize_fastapi(text)?, 24_000)
         };
-        let audio = tts
-            .generate_with_config(text, &generation, None::<fn(&[f32], f32) -> bool>)
-            .with_context(|| format!("Kokoro failed on sentence {i}"))?;
-        let rate = audio.sample_rate();
-        let duration = audio.samples().len() as f32 / rate as f32;
+        tts_time += sentence_started.elapsed();
+        let align_started = std::time::Instant::now();
+        let duration = samples.len() as f32 / rate as f32;
 
         let spoken = phonemizer.spoken_words(text);
         let align_text = spoken
@@ -159,7 +223,7 @@ pub fn prepare(
             .collect::<Vec<_>>()
             .join(" ");
         let stream = aligner.create_stream();
-        stream.accept_waveform(rate, audio.samples());
+        stream.accept_waveform(rate, &samples);
         let intervals = aligner
             .compute(&stream, &align_text)
             .with_context(|| format!("Forced alignment failed on sentence {i}"))?
@@ -168,6 +232,7 @@ pub fn prepare(
             .find(|tier| tier.name == "words")
             .map(|tier| tier.intervals)
             .unwrap_or_default();
+        align_time += align_started.elapsed();
 
         let words = align_words(&word_spans(text), &spoken, &intervals, duration);
         let start = book.duration;
@@ -178,13 +243,20 @@ pub fn prepare(
             start,
             start_byte: *start_byte,
         });
-        book.samples.extend_from_slice(audio.samples());
+        book.samples.extend_from_slice(&samples);
         progress(i + 1, sentences.len());
     }
 
     if let Err(e) = save_cache(pdf, sentences, &book) {
         eprintln!("Audio cache was not saved: {e:#}");
     }
+    eprintln!(
+        "prepared {} sentences in {:?} (tts {:?}, align {:?})",
+        sentences.len(),
+        started.elapsed(),
+        tts_time,
+        align_time
+    );
     Ok(book)
 }
 
@@ -209,7 +281,12 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     let mut hasher = DefaultHasher::new();
     "readalong-audio-cache-v2".hash(&mut hasher);
     pdf_id(pdf).hash(&mut hasher);
-    "kokoro-multi-lang-v1_1".hash(&mut hasher);
+    // Audio differs per backend, so never reuse one backend's cache for another.
+    if std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi") {
+        "kokoro-fastapi-af_heart".hash(&mut hasher);
+    } else {
+        "kokoro-multi-lang-v1_1".hash(&mut hasher);
+    }
     "english-mfa-v3.1.0".hash(&mut hasher);
     for (text, start) in sentences {
         start.hash(&mut hasher);

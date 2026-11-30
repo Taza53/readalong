@@ -25,7 +25,7 @@ and the PDFium shared library go to `~/.local/share/readalong/models`
 (`$XDG_DATA_HOME` overrides it). Generated audio, word timings and speed
 variants are cached in per-PDF directories under `~/.local/share/readalong/cache`
 and reused on the next open. Added PDFs are stored in
-`~/.local/share/readalong/library.txt`. The app needs no network at runtime.
+`~/.local/share/readalong/library.txt`. The default app needs no network at runtime.
 
 ## Run
 
@@ -39,6 +39,23 @@ Type an absolute PDF path or drag a PDF onto the window, then press **Load**.
 Opened PDFs stay in the sidebar library across restarts. Click **clear** beside
 a library entry to delete only that PDF's audio cache; the PDF itself is kept.
 Scanned/image-only PDFs report that no text was found; OCR is not in scope.
+
+## GPU speech with Kokoro-FastAPI (optional)
+
+Start the local ROCm service in one terminal, then run the app in another:
+
+```sh
+scripts/start-fastapi.sh
+READALONG_TTS=fastapi cargo run --release -- /path/to/book.pdf
+```
+
+`READALONG_FASTAPI_URL` overrides `http://127.0.0.1:8880`. Alignment, caching and
+speed control are unchanged, but audio is cached separately per backend. Without
+`READALONG_TTS`, the app uses local Kokoro v1.1 on CPU and stays fully offline.
+
+The prebuilt ROCm container is not used: its PyTorch 2.8/ROCm 6.4 runtime crashes
+on ROCm 7.2 hosts. `scripts/start-fastapi.sh` runs the source install with
+`torch 2.14.1+rocm7.2` from `~/.local/share/readalong/kokoro-fastapi`.
 
 ## Tests
 
