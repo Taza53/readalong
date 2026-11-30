@@ -683,6 +683,10 @@ fn seek_position(seconds: f32, speed: f32) -> Duration {
     Duration::from_secs_f32(seconds / speed)
 }
 
+fn should_stop_playback(generating: bool, at_end: bool, queue_empty: bool) -> bool {
+    !generating && (at_end || queue_empty)
+}
+
 fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
     let index = book
         .sentences
@@ -743,9 +747,9 @@ impl eframe::App for ReadAlong {
 
         if self.playing {
             if let Some(book) = &self.book {
-                if self.position() >= book.duration / self.speed - 0.01
-                    || (self.receiver.is_none() && self.player.as_ref().is_some_and(|p| p.empty()))
-                {
+                let at_end = self.position() >= book.duration / self.speed - 0.01;
+                let queue_empty = self.player.as_ref().is_some_and(|p| p.empty());
+                if should_stop_playback(self.receiver.is_some(), at_end, queue_empty) {
                     self.stop();
                 }
             }
@@ -1325,6 +1329,15 @@ mod smoke {
     fn speed_conversion_matches_playback_timing() {
         assert_eq!(book_time(4.0, 2.0), 8.0);
         assert_eq!(seek_position(2.0, 2.0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn keeps_playing_between_chunks() {
+        assert!(!should_stop_playback(true, true, true));
+        assert!(!should_stop_playback(true, false, true));
+        assert!(should_stop_playback(false, true, false));
+        assert!(should_stop_playback(false, false, true));
+        assert!(!should_stop_playback(false, false, false));
     }
 
     #[test]
