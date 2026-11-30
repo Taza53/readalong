@@ -968,22 +968,15 @@ impl eframe::App for ReadAlong {
                                 self.skip(1);
                             }
                             ui.add_space(6.0);
-                            let slider = egui::Slider::new(&mut position, 0.0..=duration)
-                                .show_value(false)
-                                .trailing_fill(true);
-                            let response = ui.add_sized(Vec2::new(260.0, 20.0), slider);
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                CornerRadius::same(10),
-                                Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 180),
-                                ),
-                                egui::StrokeKind::Outside,
-                            );
-                            if response.changed() {
-                                self.start_at(book_time(position, self.speed));
-                            }
+                            ui.scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(96);
+                                let slider = egui::Slider::new(&mut position, 0.0..=duration)
+                                    .show_value(false)
+                                    .trailing_fill(true);
+                                if ui.add_sized(Vec2::new(260.0, 20.0), slider).changed() {
+                                    self.start_at(book_time(position, self.speed));
+                                }
+                            });
                             ui.label(
                                 RichText::new(format!(
                                     "{} / {}",
