@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use eframe::egui;
 pub use pdfium_render::prelude::Pdfium;
-use pdfium_render::prelude::{PdfPageRenderRotation, PdfRenderConfig};
+use pdfium_render::prelude::{PdfPageRenderRotation, PdfRenderConfig, PdfiumError};
 use std::path::{Path, PathBuf};
 
 use crate::voice::model_dir;
@@ -43,10 +43,17 @@ pub struct PdfBook {
 
 pub fn pdfium() -> Result<Pdfium> {
     let lib = Pdfium::pdfium_platform_library_name_at_path(&model_dir().join("pdfium"));
-    if lib.is_file() {
-        return Ok(Pdfium::new(Pdfium::bind_to_library(&lib)?));
+    let bindings = if lib.is_file() {
+        Pdfium::bind_to_library(&lib)
+    } else {
+        Pdfium::bind_to_system_library()
+    };
+    match bindings {
+        Ok(bindings) => Ok(Pdfium::new(bindings)),
+        // Bindings are global; reuse them instead of treating a second PDF load as an error.
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
+        Err(e) => Err(e.into()),
     }
-    Ok(Pdfium::new(Pdfium::bind_to_system_library()?))
 }
 
 pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {

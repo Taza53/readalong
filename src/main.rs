@@ -1259,6 +1259,13 @@ mod smoke {
     }
 
     #[test]
+    #[ignore = "manual: needs the PDFium library"]
+    fn pdfium_can_be_initialized_more_than_once() {
+        pdf::pdfium().unwrap();
+        pdf::pdfium().unwrap();
+    }
+
+    #[test]
     #[ignore = "manual: needs downloaded models and READALONG_SMOKE_PDF"]
     fn end_to_end() {
         let Ok(path) = std::env::var("READALONG_SMOKE_PDF") else {
