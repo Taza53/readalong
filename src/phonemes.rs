@@ -3,12 +3,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
 
 use crate::text::{normalized, word_spans};
 
 #[derive(Default)]
 struct Lexicon {
     words: HashMap<String, Vec<String>>,
+    phones: HashSet<String>,
 }
 
 impl Lexicon {
@@ -26,9 +28,11 @@ impl Lexicon {
                 .take_while(|p| !p.contains("||"))
                 .map(str::to_owned)
                 .collect();
-            if !phones.is_empty() {
-                out.words.entry(normalized(word)).or_insert(phones);
+            if phones.is_empty() {
+                continue;
             }
+            out.phones.extend(phones.iter().cloned());
+            out.words.entry(normalized(word)).or_insert(phones);
         }
         Ok(out)
     }
@@ -42,7 +46,63 @@ impl Lexicon {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Pronunciation {
+    kokoro: Vec<String>,
+    mfa: Vec<String>,
+}
+
+pub struct Phonemizer {
+    kokoro: Lexicon,
+    mfa: Lexicon,
+    tokens: HashSet<char>,
+    cache: HashMap<String, Pronunciation>,
+    espeak: bool,
+}
+
 impl Phonemizer {
+    pub fn load(kokoro_dir: &Path, mfa_dir: &Path) -> Result<Self> {
+        let kokoro = Lexicon::load(&kokoro_dir.join("lexicon-us-en.txt"))?;
+        let mfa = Lexicon::load(&mfa_dir.join("lexicon.txt"))?;
+        let raw = fs::read_to_string(kokoro_dir.join("tokens.txt"))?;
+        let tokens = raw
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|token| token.chars().next())
+            .collect();
+        let espeak = Command::new("espeak-ng")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        Ok(Self {
+            kokoro,
+            mfa,
+            tokens,
+            cache: HashMap::new(),
+            espeak,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_maps(kokoro: &[(&str, &[&str])], mfa: &[(&str, &[&str])]) -> Self {
+        let make = |entries: &[(&str, &[&str])]| {
+            let mut lex = Lexicon::default();
+            for (word, phones) in entries {
+                let phones: Vec<String> = phones.iter().map(|p| p.to_string()).collect();
+                lex.phones.extend(phones.iter().cloned());
+                lex.words.insert(normalized(word), phones);
+            }
+            lex
+        };
+        Self {
+            kokoro: make(kokoro),
+            mfa: make(mfa),
+            tokens: HashSet::new(),
+            cache: HashMap::new(),
+            espeak: false,
+        }
+    }
+
     pub fn knows_mfa(&self, word: &str) -> bool {
         self.mfa.contains(&Self::aligner_key(word))
     }
@@ -62,52 +122,88 @@ impl Phonemizer {
             .map_or(start, |(i, c)| i + c.len_utf8());
         lower[start..end].to_string()
     }
-}
 
-pub struct Phonemizer {
-    kokoro: Lexicon,
-    mfa: Lexicon,
-    tokens: HashSet<char>,
-}
+    /// One pronunciation feeds both Kokoro synthesis and the aligner lexicon,
+    /// so every spoken word maps back to the same PDF word.
+    fn pronunciation(&mut self, word: &str) -> Pronunciation {
+        let key = normalized(word);
+        if key.is_empty() {
+            return Pronunciation::default();
+        }
+        if let Some(found) = self.cache.get(&key) {
+            return found.clone();
+        }
 
-impl Phonemizer {
-    pub fn load(kokoro_dir: &Path, mfa_dir: &Path) -> Result<Self> {
-        let kokoro = Lexicon::load(&kokoro_dir.join("lexicon-us-en.txt"))?;
-        let mfa = Lexicon::load(&mfa_dir.join("lexicon.txt"))?;
-        let raw = fs::read_to_string(kokoro_dir.join("tokens.txt"))?;
-        let tokens = raw
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .filter_map(|token| token.chars().next())
-            .collect();
-        Ok(Self {
-            kokoro,
-            mfa,
-            tokens,
-        })
+        let known = key.chars().all(|c| c.is_ascii_digit())
+            || self.kokoro.contains(&key)
+            || self.mfa.contains(&key);
+        let espeak = (!known).then(|| self.espeak_pronunciation(&key)).flatten();
+        let mut out = if key.chars().all(|c| c.is_ascii_digit()) {
+            let words = number_words(&key)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            self.lexicon_pronunciation(&words)
+        } else if self.kokoro.contains(&key) || self.mfa.contains(&key) {
+            self.lexicon_pronunciation(std::slice::from_ref(&key))
+        } else {
+            espeak
+                .clone()
+                .unwrap_or_else(|| self.lexicon_pronunciation(&self.subwords(&key)))
+        };
+        if out.kokoro.is_empty() {
+            out.kokoro = espeak
+                .as_ref()
+                .map(|p| p.kokoro.clone())
+                .unwrap_or_else(|| self.lexicon_pronunciation(&self.subwords(&key)).kokoro);
+        }
+        if out.mfa.is_empty() {
+            out.mfa = espeak
+                .map(|p| p.mfa)
+                .unwrap_or_else(|| self.mfa_phones(&key));
+        }
+
+        self.cache.insert(key, out.clone());
+        out
     }
 
-    #[cfg(test)]
-    fn from_maps(kokoro: &[(&str, &[&str])], mfa: &[(&str, &[&str])]) -> Self {
-        let make = |entries: &[(&str, &[&str])]| {
-            let mut lex = Lexicon::default();
-            for (word, phones) in entries {
-                lex.words.insert(
-                    normalized(word),
-                    phones.iter().map(|p| p.to_string()).collect(),
-                );
+    fn lexicon_pronunciation(&self, words: &[String]) -> Pronunciation {
+        let mut kokoro = Vec::new();
+        let mut mfa = Vec::new();
+        for word in words {
+            if let Some(phones) = self.kokoro.get(word) {
+                kokoro.extend_from_slice(phones);
             }
-            lex
+            mfa.extend(self.mfa_phones(word));
+        }
+        Pronunciation { kokoro, mfa }
+    }
+
+    fn espeak_pronunciation(&self, word: &str) -> Option<Pronunciation> {
+        if !self.espeak {
+            return None;
+        }
+        let output = Command::new("espeak-ng")
+            .args(["-v", "en-us", "-q", "--ipa", word])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let ipa = String::from_utf8_lossy(&output.stdout);
+        let out = Pronunciation {
+            kokoro: kokoro_ipa_phones(&ipa, &self.tokens),
+            mfa: mfa_ipa_phones(&ipa, &self.mfa.phones),
         };
-        Self {
-            kokoro: make(kokoro),
-            mfa: make(mfa),
-            tokens: HashSet::new(),
+        if out.kokoro.is_empty() || out.mfa.is_empty() {
+            None
+        } else {
+            Some(out)
         }
     }
 
     /// Words from the lexicon (or lexicon-backed fallbacks) that pronounce `word`.
-    /// No skipped tokens: every alphanumeric run becomes speech.
+    /// This is the fallback when espeak-ng is unavailable.
     pub fn subwords(&self, word: &str) -> Vec<String> {
         let key = normalized(word);
         if self.kokoro.contains(&key) {
@@ -120,16 +216,22 @@ impl Phonemizer {
         out
     }
 
-    /// Lexicon words spoken for each sentence word, paired with that word's
-    /// index. Kokoro synthesis and forced alignment use this same vocabulary.
+    /// Spoken labels paired with the displayed word they came from. Digits are
+    /// expanded because the aligner tokenizes numbers before lexicon lookup.
     pub fn spoken_words(&self, sentence: &str) -> Vec<(String, usize)> {
         word_spans(sentence)
             .iter()
             .enumerate()
             .flat_map(|(index, span)| {
-                self.subwords(&span.text)
-                    .into_iter()
-                    .map(move |word| (word, index))
+                let key = normalized(&span.text);
+                if key.chars().all(|c| c.is_ascii_digit()) {
+                    number_words(&key)
+                        .into_iter()
+                        .map(|word| (word.to_owned(), index))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![(Self::aligner_key(&span.text), index)]
+                }
             })
             .collect()
     }
@@ -185,31 +287,29 @@ impl Phonemizer {
         }
     }
 
-    pub fn phonemes(&self, sentence: &str) -> Vec<i32> {
+    fn flush_word(&mut self, word: &mut String, out: &mut String) {
+        if word.is_empty() {
+            return;
+        }
+        let pronunciation = self.pronunciation(word);
+        self.append(out, &pronunciation.kokoro);
+        word.clear();
+    }
+
+    pub fn phonemes(&mut self, sentence: &str) -> Vec<i32> {
         let mut out = String::new();
         let mut word = String::new();
-        let flush = |word: &mut String, out: &mut String, this: &Self| {
-            if word.is_empty() {
-                return;
-            }
-            for sub in this.subwords(word) {
-                if let Some(phones) = this.kokoro.get(&sub) {
-                    this.append(out, phones);
-                }
-            }
-            word.clear();
-        };
         for ch in sentence.chars() {
             if ch.is_alphanumeric() || ((ch == '\'' || ch == '-') && !word.is_empty()) {
                 word.push(ch);
             } else {
-                flush(&mut word, &mut out, self);
+                self.flush_word(&mut word, &mut out);
                 if self.tokens.contains(&ch) {
                     out.push(ch);
                 }
             }
         }
-        flush(&mut word, &mut out, self);
+        self.flush_word(&mut word, &mut out);
         out.chars().map(|c| c as i32).collect()
     }
 
@@ -234,7 +334,7 @@ impl Phonemizer {
 
     /// Writes a copy of the base aligner lexicon plus a pronunciation for every
     /// word the base lexicon does not know, so alignment never falls back to `spn`.
-    pub fn augment_mfa_lexicon(&self, base: &Path, out: &Path, words: &[String]) -> Result<()> {
+    pub fn augment_mfa_lexicon(&mut self, base: &Path, out: &Path, words: &[String]) -> Result<()> {
         let raw = fs::read_to_string(base)
             .with_context(|| format!("Could not read lexicon {}", base.display()))?;
         let mut seen: HashSet<String> = raw
@@ -249,13 +349,136 @@ impl Phonemizer {
             if key.is_empty() || !seen.insert(key.clone()) {
                 continue;
             }
-            let phones = self.mfa_phones(&key);
+            let phones = self.pronunciation(&key).mfa;
             if phones.is_empty() {
                 return Err(anyhow!("No fallback pronunciation for {key}"));
             }
             writeln!(file, "{} {}", key, phones.join(" "))?;
         }
         Ok(())
+    }
+}
+
+fn kokoro_ipa_phones(ipa: &str, tokens: &HashSet<char>) -> Vec<String> {
+    let chars: Vec<char> = ipa.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        let mapped: String = match (ch, next) {
+            ('d', Some('ʒ')) => {
+                i += 1;
+                "ʤ".into()
+            }
+            ('t', Some('ʃ')) => {
+                i += 1;
+                "ʧ".into()
+            }
+            ('t', Some('s')) => {
+                i += 1;
+                "ʦ".into()
+            }
+            ('t', Some('ɕ')) => {
+                i += 1;
+                "ʨ".into()
+            }
+            ('d', Some('z')) => {
+                i += 1;
+                "ʣ".into()
+            }
+            ('d', Some('ʑ')) => {
+                i += 1;
+                "ʥ".into()
+            }
+            _ => kokoro_ipa_char(ch),
+        };
+        for c in mapped.chars() {
+            if tokens.is_empty() || tokens.contains(&c) {
+                out.push(c.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn kokoro_ipa_char(ch: char) -> String {
+    match ch {
+        'ɚ' => "ɹə".into(),
+        'ɝ' => "ɹ".into(),
+        'ɫ' => "l".into(),
+        'ʉ' => "u".into(),
+        'ʏ' => "ɪ".into(),
+        'ɞ' => "ɔ".into(),
+        'ɵ' => "ʊ".into(),
+        'ɘ' => "ə".into(),
+        'ɶ' => "æ".into(),
+        'ɱ' => "m".into(),
+        'ʍ' => "w".into(),
+        'ɥ' => "j".into(),
+        _ => ch.to_string(),
+    }
+}
+
+fn mfa_ipa_phones(ipa: &str, known: &HashSet<String>) -> Vec<String> {
+    let chars: Vec<char> = ipa.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() || matches!(ch, 'ˈ' | 'ˌ') {
+            i += 1;
+            continue;
+        }
+        let next = chars.get(i + 1).copied();
+        let (mapped, mut consumed) = match (ch, next) {
+            ('d', Some('ʒ')) => ("dʒ".to_string(), 2),
+            ('t', Some('ʃ')) => ("tʃ".to_string(), 2),
+            ('t', Some('s')) => ("ts".to_string(), 2),
+            ('t', Some('ɕ')) => ("tɕ".to_string(), 2),
+            ('d', Some('z')) => ("dz".to_string(), 2),
+            ('d', Some('ʑ')) => ("dʑ".to_string(), 2),
+            _ => (mfa_ipa_char(ch), 1),
+        };
+        let mut phone = mapped;
+        if chars.get(i + consumed) == Some(&'ː') {
+            let longer = format!("{phone}ː");
+            if known.is_empty() || known.contains(&longer) {
+                phone = longer;
+                consumed += 1;
+            }
+        }
+        if known.is_empty() || known.contains(&phone) {
+            out.push(phone);
+        } else {
+            for c in phone.chars() {
+                let single = c.to_string();
+                if known.is_empty() || known.contains(&single) {
+                    out.push(single);
+                }
+            }
+        }
+        i += consumed;
+    }
+    out
+}
+
+fn mfa_ipa_char(ch: char) -> String {
+    match ch {
+        'ɫ' => "l".into(),
+        'ʏ' => "ɪ".into(),
+        'ɞ' => "ɔ".into(),
+        'ɵ' => "ʊ".into(),
+        'ɘ' => "ə".into(),
+        'ɶ' => "ɑ".into(),
+        'ɱ' => "m".into(),
+        'ʍ' => "w".into(),
+        'ɥ' => "j".into(),
+        'ᵊ' => "ə".into(),
+        'ᵻ' => "ɪ".into(),
+        '̃' | 'ʰ' | 'ʲ' => String::new(),
+        _ => ch.to_string(),
     }
 }
 
@@ -340,7 +563,7 @@ fn append_group(n: u32, out: &mut Vec<&'static str>) {
         }
     } else if n >= 20 {
         out.push(TENS[(n / 10) as usize]);
-        if n % 10 > 0 {
+        if !n.is_multiple_of(10) {
             out.push(UNITS[(n % 10) as usize]);
         }
     } else {
@@ -354,7 +577,7 @@ mod tests {
 
     #[test]
     fn spells_oov_words_with_lexicon_words() {
-        let p = Phonemizer::from_maps(
+        let mut p = Phonemizer::from_maps(
             &[
                 ("m", &["ˈ", "ɛ", "m"]),
                 ("s", &["ˈ", "ɛ", "s"]),
@@ -371,6 +594,40 @@ mod tests {
             ["m", "s", "t", "three", "hundred", "and", "seventy", "four"]
         );
         assert!(!p.phonemes("MST374").is_empty());
+    }
+
+    #[test]
+    fn spoken_labels_map_back_to_words() {
+        let p = Phonemizer::from_maps(&[], &[]);
+        assert_eq!(
+            p.spoken_words("MST374 general-enquiries."),
+            [("mst374".into(), 0), ("general-enquiries".into(), 1)]
+        );
+        assert_eq!(
+            p.spoken_words("MST374 197"),
+            [
+                ("mst374".into(), 0),
+                ("one".into(), 1),
+                ("hundred".into(), 1),
+                ("and".into(), 1),
+                ("ninety".into(), 1),
+                ("seven".into(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_espeak_ipa_to_both_phone_sets() {
+        let tokens: HashSet<char> = "ɛmstiːʌndɹəvɔˈˌ".chars().collect();
+        let known: HashSet<String> = ["ɛ", "m", "s", "t", "iː", "ə", "v"]
+            .map(str::to_owned)
+            .into();
+        let ipa = "ˌɛmˌɛstˈiː əv";
+        assert!(!kokoro_ipa_phones(ipa, &tokens).is_empty());
+        assert_eq!(
+            mfa_ipa_phones(ipa, &known),
+            ["ɛ", "m", "ɛ", "s", "t", "iː", "ə", "v"]
+        );
     }
 
     #[test]

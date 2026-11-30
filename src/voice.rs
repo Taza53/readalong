@@ -1,10 +1,15 @@
 use crate::phonemes::Phonemizer;
 use crate::text::{normalized, word_spans, WordSpan};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use sherpa_onnx::{
     AlignmentInterval, ForcedAligner, ForcedAlignerConfig, GenerationConfig, OfflineTts,
     OfflineTtsConfig, OfflineTtsKokoroModelConfig,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub struct Book {
@@ -12,6 +17,7 @@ pub struct Book {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub duration: f32,
+    pub cached: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +45,12 @@ pub fn model_dir() -> PathBuf {
     base.join("readalong/models")
 }
 
+fn cache_dir() -> PathBuf {
+    let mut dir = model_dir();
+    dir.pop();
+    dir.join("cache")
+}
+
 fn require(dir: &Path, relative: &str) -> Result<PathBuf> {
     let path = dir.join(relative);
     if !path.is_file() {
@@ -54,13 +66,18 @@ pub fn prepare(
     sentences: &[(String, usize)],
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Book> {
+    if let Some(book) = load_cached(sentences) {
+        progress(sentences.len(), sentences.len());
+        return Ok(book);
+    }
+
     let dir = model_dir();
     let kokoro = dir.join("kokoro-multi-lang-v1_1");
     let fa = dir.join("english-mfa-v3.1.0");
-    let phonemizer = Phonemizer::load(&kokoro, &fa)?;
+    let mut phonemizer = Phonemizer::load(&kokoro, &fa)?;
 
     let mut oov = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for (text, _) in sentences {
         for (word, _) in phonemizer.spoken_words(text) {
             if seen.insert(word.clone()) && !phonemizer.knows_mfa(&word) {
@@ -103,9 +120,11 @@ pub fn prepare(
     };
     let tts = OfflineTts::create(&tts_config).context("Could not create Kokoro TTS")?;
 
-    let mut fa_config = ForcedAlignerConfig::default();
-    fa_config.model_dir = Some(fa.to_string_lossy().into_owned());
-    fa_config.lexicon = Some(lexicon.to_string_lossy().into_owned());
+    let fa_config = ForcedAlignerConfig {
+        model_dir: Some(fa.to_string_lossy().into_owned()),
+        lexicon: Some(lexicon.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let aligner = ForcedAligner::create(&fa_config).context("Could not create forced aligner")?;
 
     let mut book = Book {
@@ -113,6 +132,7 @@ pub fn prepare(
         samples: Vec::new(),
         sample_rate: tts.sample_rate() as u32,
         duration: 0.0,
+        cached: false,
     };
 
     for (i, (text, start_byte)) in sentences.iter().enumerate() {
@@ -157,7 +177,189 @@ pub fn prepare(
         progress(i + 1, sentences.len());
     }
 
+    if let Err(e) = save_cache(sentences, &book) {
+        eprintln!("Audio cache was not saved: {e:#}");
+    }
     Ok(book)
+}
+
+fn cache_key(sentences: &[(String, usize)]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    "readalong-audio-cache-v1".hash(&mut hasher);
+    "kokoro-multi-lang-v1_1".hash(&mut hasher);
+    "english-mfa-v3.1.0".hash(&mut hasher);
+    for (text, start) in sentences {
+        start.hash(&mut hasher);
+        text.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn cache_files(dir: &Path, key: u64) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("{key:016x}.wav")),
+        dir.join(format!("{key:016x}.timings")),
+    )
+}
+
+fn load_cached(sentences: &[(String, usize)]) -> Option<Book> {
+    load_cached_from(&cache_dir(), sentences)
+}
+
+fn load_cached_from(dir: &Path, sentences: &[(String, usize)]) -> Option<Book> {
+    let (wav, timings) = cache_files(dir, cache_key(sentences));
+    let (samples, sample_rate) = read_wav(&wav).ok()?;
+    let metadata = fs::read_to_string(timings).ok()?;
+    let (sentences, duration) = parse_timings(&metadata, sentences, &samples, sample_rate)?;
+    Some(Book {
+        sentences,
+        samples,
+        sample_rate,
+        duration,
+        cached: true,
+    })
+}
+
+fn save_cache(sentences: &[(String, usize)], book: &Book) -> Result<()> {
+    save_cache_in(&cache_dir(), sentences, book)
+}
+
+fn save_cache_in(dir: &Path, sentences: &[(String, usize)], book: &Book) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let (wav, timings) = cache_files(dir, cache_key(sentences));
+    write_wav(&wav, &book.samples, book.sample_rate)?;
+    let mut file = File::create(timings)?;
+    writeln!(
+        file,
+        "2 {} {} {}",
+        book.sample_rate,
+        book.duration,
+        book.sentences.len()
+    )?;
+    for sentence in &book.sentences {
+        writeln!(
+            file,
+            "{} {} {}",
+            sentence.start,
+            sentence.start_byte,
+            sentence.words.len()
+        )?;
+        for word in &sentence.words {
+            writeln!(
+                file,
+                "{} {} {} {}",
+                word.start_byte, word.end_byte, word.start, word.end
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
+    let data_size: u32 = (samples.len() * 2).try_into()?;
+    let mut file = File::create(path)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&(36 + data_size).to_le_bytes())?;
+    file.write_all(b"WAVEfmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&sample_rate.to_le_bytes())?;
+    file.write_all(&(sample_rate * 2).to_le_bytes())?;
+    file.write_all(&2u16.to_le_bytes())?;
+    file.write_all(&16u16.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&data_size.to_le_bytes())?;
+    for &sample in samples {
+        let value = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        file.write_all(&value.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let bytes = fs::read(path)?;
+    ensure!(
+        bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "not a WAV file"
+    );
+    let mut pos = 12;
+    let mut sample_rate = None;
+    let mut pcm = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?) as usize;
+        pos += 8;
+        if pos + size > bytes.len() {
+            break;
+        }
+        if id == b"fmt " {
+            ensure!(size >= 8, "WAV fmt chunk is too short");
+            sample_rate = Some(u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?));
+        } else if id == b"data" {
+            pcm = Some(&bytes[pos..pos + size]);
+        }
+        pos += size + size % 2;
+    }
+    let sample_rate = sample_rate.context("WAV has no sample rate")?;
+    let pcm = pcm.context("WAV has no data chunk")?;
+    let samples = pcm
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
+        .collect();
+    Ok((samples, sample_rate))
+}
+
+fn parse_timings(
+    metadata: &str,
+    sentences: &[(String, usize)],
+    samples: &[f32],
+    sample_rate: u32,
+) -> Option<(Vec<TimedSentence>, f32)> {
+    let mut lines = metadata.lines();
+    let header: Vec<&str> = lines.next()?.split_whitespace().collect();
+    if header.first() != Some(&"2") || header.len() != 4 {
+        return None;
+    }
+    if header[1].parse::<u32>().ok()? != sample_rate
+        || header[3].parse::<usize>().ok()? != sentences.len()
+    {
+        return None;
+    }
+    let duration = header[2].parse::<f32>().ok()?;
+    if samples.is_empty() || !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(sentences.len());
+    for (text, start_byte) in sentences {
+        let fields: Vec<&str> = lines.next()?.split_whitespace().collect();
+        if fields.len() != 3 || fields[1].parse::<usize>().ok()? != *start_byte {
+            return None;
+        }
+        let start = fields[0].parse::<f32>().ok()?;
+        let word_count = fields[2].parse::<usize>().ok()?;
+        let mut words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            let fields: Vec<&str> = lines.next()?.split_whitespace().collect();
+            if fields.len() != 4 {
+                return None;
+            }
+            words.push(TimedWord {
+                start_byte: fields[0].parse().ok()?,
+                end_byte: fields[1].parse().ok()?,
+                start: fields[2].parse().ok()?,
+                end: fields[3].parse().ok()?,
+            });
+        }
+        out.push(TimedSentence {
+            text: text.clone(),
+            words,
+            start,
+            start_byte: *start_byte,
+        });
+    }
+    Some((out, duration))
 }
 
 fn align_words(
@@ -323,5 +525,59 @@ mod tests {
         );
         assert_eq!((words[0].start, words[0].end), (0.1, 0.9));
         assert_eq!((words[1].start, words[1].end), (1.0, 1.2));
+    }
+
+    #[test]
+    fn round_trips_audio_cache() {
+        let sentences = [("Hello world".into(), 0usize), ("Again.".into(), 12)];
+        let book = Book {
+            sentences: vec![TimedSentence {
+                text: "Hello world".into(),
+                words: vec![
+                    TimedWord {
+                        start_byte: 0,
+                        end_byte: 5,
+                        start: 0.1,
+                        end: 0.4,
+                    },
+                    TimedWord {
+                        start_byte: 6,
+                        end_byte: 11,
+                        start: 0.5,
+                        end: 0.9,
+                    },
+                ],
+                start: 0.0,
+                start_byte: 0,
+            }],
+            samples: vec![0.0, 0.5, -0.5, 1.0],
+            sample_rate: 24_000,
+            duration: 1.2,
+            cached: false,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        save_cache_in(&dir, &sentences[..1], &book).unwrap();
+
+        let loaded = load_cached_from(&dir, &sentences[..1]).unwrap();
+        assert!(loaded.cached);
+        assert_eq!(loaded.sample_rate, 24_000);
+        assert_eq!(loaded.samples.len(), book.samples.len());
+        assert_eq!(loaded.sentences[0].text, "Hello world");
+        assert_eq!(
+            (
+                loaded.sentences[0].words[0].start,
+                loaded.sentences[0].words[1].end
+            ),
+            (0.1, 0.9)
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

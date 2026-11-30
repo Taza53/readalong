@@ -35,8 +35,7 @@ pub fn sentence_spans(text: &str) -> Vec<(usize, usize)> {
         let before = &text[start..*byte];
         let last_word = before
             .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .next_back()
+            .rfind(|w| !w.is_empty())
             .unwrap_or("")
             .to_lowercase();
         if *c == '.' && ABBREVIATIONS.contains(&last_word.as_str()) {

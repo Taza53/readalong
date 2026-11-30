@@ -2,13 +2,15 @@
 
 Local, offline read-along for text-based PDFs. Pages are rendered by PDFium
 exactly as imported, with translucent sentence/word overlays at glyph positions.
-Kokoro 82M v1.1 English speech is generated from lexicon phonemes (no espeak-ng) so
-OOV words, numbers and acronyms are spelled out instead of skipped; MFA provides
-true word-level forced alignment.
+Kokoro 82M v1.1 generates the speech; espeak-ng supplies pronunciations for
+words missing from its lexicon, and MFA provides true word-level forced
+alignment. No word is skipped.
 
 The interface mirrors Speechify's observed layout — dark sidebar, rounded
-reader panel, white page and a floating bottom transport bar — without using
-any Speechify API, voice, model or asset.
+reader panel, white page and a floating bottom transport bar — with its blue
+highlight colors. It uses no Speechify API, voice, model or asset. The sidebar
+can be collapsed; clicking a word starts reading from there; the transport bar
+plays the saved audio at 0.75x to 2x speed.
 
 ## Setup
 
@@ -17,9 +19,11 @@ cargo build --release
 bash scripts/setup-models.sh   # one-time download, ~375 MB, stored outside git
 ```
 
-Models, the English lexicons and the PDFium shared library go to
-`~/.local/share/readalong/models` (`$XDG_DATA_HOME` overrides it). The app needs
-no network at runtime.
+`espeak-ng` must be installed. Models, the English lexicons and the PDFium
+shared library go to `~/.local/share/readalong/models` (`$XDG_DATA_HOME`
+overrides it). Generated audio and word timings are cached beside it in
+`~/.local/share/readalong/cache` and reused on the next open. The app needs no
+network at runtime.
 
 ## Run
 

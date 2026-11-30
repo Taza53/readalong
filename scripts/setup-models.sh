@@ -2,6 +2,11 @@
 # One-time download. Models live outside the repo and are never committed.
 set -euo pipefail
 
+if ! command -v espeak-ng >/dev/null 2>&1; then
+  echo "espeak-ng is required for OOV pronunciation. Install it with your package manager." >&2
+  exit 1
+fi
+
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/readalong/models"
 CACHE="$DATA_DIR/.downloads"
 mkdir -p "$CACHE"

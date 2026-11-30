@@ -23,8 +23,9 @@ const SIDEBAR: Color32 = Color32::from_rgb(25, 25, 25);
 const PANEL: Color32 = Color32::from_rgb(36, 36, 36);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
 const ACCENT: Color32 = Color32::from_rgb(84, 86, 244);
-const SENTENCE_HL: Color32 = Color32::from_rgb(246, 227, 200);
-const WORD_HL: Color32 = Color32::from_rgb(224, 226, 254);
+const SENTENCE_HL: Color32 = Color32::from_rgb(224, 227, 255);
+const WORD_HL: Color32 = Color32::from_rgb(171, 179, 254);
+const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 enum PrepareMsg {
     Progress(usize, usize),
@@ -48,6 +49,8 @@ struct ReadAlong {
     player_loaded: bool,
     playing: bool,
     last_scrolled: Option<usize>,
+    sidebar_open: bool,
+    speed: f32,
 }
 
 impl ReadAlong {
@@ -66,7 +69,7 @@ impl ReadAlong {
         let (device, player): (Option<MixerDeviceSink>, Option<Player>) =
             match DeviceSinkBuilder::open_default_sink() {
                 Ok(handle) => {
-                    let player = Player::connect_new(&handle.mixer());
+                    let player = Player::connect_new(handle.mixer());
                     (Some(handle), Some(player))
                 }
                 Err(e) => {
@@ -100,6 +103,8 @@ impl ReadAlong {
             player_loaded: false,
             playing: false,
             last_scrolled: None,
+            sidebar_open: true,
+            speed: 1.0,
         };
         if !app.path.is_empty() {
             app.load();
@@ -174,15 +179,14 @@ impl ReadAlong {
                     self.status = format!("Synthesizing and aligning: {done}/{total}");
                 }
                 PrepareMsg::Done(Ok(book)) => {
-                    self.status = format!(
-                        "Ready: {} sentences{}",
-                        book.sentences.len(),
-                        if self.limit.is_some() {
-                            " (preview)"
-                        } else {
-                            ""
-                        }
-                    );
+                    let mut note = String::new();
+                    if self.limit.is_some() {
+                        note.push_str(" (preview)");
+                    }
+                    if book.cached {
+                        note.push_str(" (cached)");
+                    }
+                    self.status = format!("Ready: {} sentences{}", book.sentences.len(), note);
                     if let Some(handle) = &self.device {
                         self.playback_rate = handle.config().sample_rate().get();
                         self.play_audio = if book.sample_rate == self.playback_rate {
@@ -206,8 +210,15 @@ impl ReadAlong {
     fn position(&self) -> f32 {
         self.player
             .as_ref()
-            .map(|p| p.get_pos().as_secs_f32())
+            .map(|p| playback_position(p.get_pos().as_secs_f32(), self.speed))
             .unwrap_or(0.0)
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        self.speed = speed;
+        if let Some(player) = &self.player {
+            player.set_speed(speed);
+        }
     }
 
     fn start_at(&mut self, seconds: f32) {
@@ -224,8 +235,8 @@ impl ReadAlong {
             player.pause();
             self.player_loaded = true;
         }
-        let seconds = seconds.max(0.0);
-        let _ = player.try_seek(Duration::from_secs_f32(seconds));
+        let seconds = seek_position(seconds.max(0.0), self.speed);
+        let _ = player.try_seek(seconds);
         player.play();
         self.playing = true;
     }
@@ -301,6 +312,18 @@ impl ReadAlong {
         )
     }
 
+    fn word_at(
+        &self,
+        page: usize,
+        pos: egui::Pos2,
+        layout: &pdf::PageLayout,
+        rect: egui::Rect,
+    ) -> Option<f32> {
+        let book = self.book.as_ref()?;
+        let document = self.document.as_ref()?;
+        word_at(book, document, page, pos, layout, rect)
+    }
+
     fn page_texture(
         &mut self,
         ctx: &egui::Context,
@@ -342,6 +365,46 @@ fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
             samples[lo] * (1.0 - t) + samples[hi] * t
         })
         .collect()
+}
+
+fn word_at(
+    book: &Book,
+    document: &pdf::PdfBook,
+    page: usize,
+    pos: egui::Pos2,
+    layout: &pdf::PageLayout,
+    rect: egui::Rect,
+) -> Option<f32> {
+    let mut best: Option<(f32, f32)> = None;
+    for sentence in &book.sentences {
+        for word in &sentence.words {
+            let start = sentence.start_byte + word.start_byte;
+            let end = sentence.start_byte + word.end_byte;
+            for b in document
+                .boxes(start, end)
+                .into_iter()
+                .filter(|b| b.page == page)
+            {
+                let box_rect = pdf::screen_box(layout, b, rect);
+                if !box_rect.contains(pos) {
+                    continue;
+                }
+                let area = box_rect.width() * box_rect.height();
+                if best.is_none_or(|(smallest, _)| area < smallest) {
+                    best = Some((area, sentence.start + word.start));
+                }
+            }
+        }
+    }
+    best.map(|(_, start)| start)
+}
+
+fn playback_position(elapsed: f32, speed: f32) -> f32 {
+    elapsed / speed
+}
+
+fn seek_position(seconds: f32, speed: f32) -> Duration {
+    Duration::from_secs_f32(seconds / speed)
 }
 
 fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
@@ -418,74 +481,88 @@ impl eframe::App for ReadAlong {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::left("sidebar")
-            .exact_size(280.0)
-            .frame(Frame::new().fill(SIDEBAR).stroke(Stroke::NONE))
-            .show(ui, |ui| {
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new("ReadAlong")
-                            .color(Color32::WHITE)
-                            .size(20.0)
-                            .strong(),
-                    );
-                });
-                ui.add_space(24.0);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    let add = Button::new(RichText::new("Add PDF").color(Color32::WHITE).strong())
-                        .min_size(Vec2::new(256.0, 40.0))
-                        .corner_radius(CornerRadius::same(20))
-                        .fill(ACCENT)
-                        .stroke(Stroke::NONE);
-                    if ui.add(add).clicked() {
-                        self.status = "Drag a PDF onto the window, or paste a path below.".into();
-                    }
-                });
-                ui.add_space(28.0);
-                ui.add_space(12.0);
-                ui.label(RichText::new("LIBRARY").color(MUTED).size(11.0).strong());
-                ui.add_space(8.0);
-                ui.add_space(12.0);
-                if self.book.is_some() {
-                    let title = Path::new(&self.path)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| self.path.clone());
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(title).color(Color32::WHITE).size(14.0));
-                    ui.add_space(12.0);
-                } else {
-                    ui.label(RichText::new("No document open").color(MUTED).size(13.0));
-                }
-
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(&self.status).color(MUTED).size(12.0));
-                    ui.add_space(8.0);
+        if self.sidebar_open {
+            egui::Panel::left("sidebar")
+                .exact_size(280.0)
+                .frame(Frame::new().fill(SIDEBAR).stroke(Stroke::NONE))
+                .show(ui, |ui| {
+                    ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.path)
-                                .hint_text("PDF path")
-                                .desired_width(190.0),
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("ReadAlong")
+                                .color(Color32::WHITE)
+                                .size(20.0)
+                                .strong(),
                         );
-                        if ui
-                            .add(
-                                Button::new("Load")
-                                    .corner_radius(CornerRadius::same(10))
-                                    .stroke(Stroke::NONE),
-                            )
-                            .clicked()
-                        {
-                            self.load();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let close = Button::new(RichText::new("<").color(MUTED))
+                                .min_size(Vec2::new(26.0, 26.0))
+                                .corner_radius(CornerRadius::same(13))
+                                .fill(Color32::from_rgb(48, 48, 48))
+                                .stroke(Stroke::NONE);
+                            if ui.add(close).clicked() {
+                                self.sidebar_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(24.0);
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        let add =
+                            Button::new(RichText::new("Add PDF").color(Color32::WHITE).strong())
+                                .min_size(Vec2::new(256.0, 40.0))
+                                .corner_radius(CornerRadius::same(20))
+                                .fill(ACCENT)
+                                .stroke(Stroke::NONE);
+                        if ui.add(add).clicked() {
+                            self.status =
+                                "Drag a PDF onto the window, or paste a path below.".into();
                         }
                     });
-                    ui.label(RichText::new("PDF PATH").color(MUTED).size(11.0).strong());
+                    ui.add_space(28.0);
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("LIBRARY").color(MUTED).size(11.0).strong());
+                    ui.add_space(8.0);
+                    ui.add_space(12.0);
+                    if self.book.is_some() {
+                        let title = Path::new(&self.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| self.path.clone());
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(title).color(Color32::WHITE).size(14.0));
+                        ui.add_space(12.0);
+                    } else {
+                        ui.label(RichText::new("No document open").color(MUTED).size(13.0));
+                    }
+
+                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(&self.status).color(MUTED).size(12.0));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.path)
+                                    .hint_text("PDF path")
+                                    .desired_width(190.0),
+                            );
+                            if ui
+                                .add(
+                                    Button::new("Load")
+                                        .corner_radius(CornerRadius::same(10))
+                                        .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                self.load();
+                            }
+                        });
+                        ui.label(RichText::new("PDF PATH").color(MUTED).size(11.0).strong());
+                    });
                 });
-            });
+        }
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(PANEL).stroke(Stroke::NONE))
@@ -499,6 +576,17 @@ impl eframe::App for ReadAlong {
                         ui.add_space(8.0);
                         ui.horizontal_centered(|ui| {
                             ui.add_space(8.0);
+                            if !self.sidebar_open {
+                                let open = Button::new(RichText::new(">").color(MUTED))
+                                    .min_size(Vec2::new(26.0, 26.0))
+                                    .corner_radius(CornerRadius::same(13))
+                                    .fill(Color32::from_rgb(48, 48, 48))
+                                    .stroke(Stroke::NONE);
+                                if ui.add(open).clicked() {
+                                    self.sidebar_open = true;
+                                }
+                                ui.add_space(8.0);
+                            }
                             let title = if self.book.is_some() {
                                 Path::new(&self.path)
                                     .file_name()
@@ -553,6 +641,7 @@ impl eframe::App for ReadAlong {
                 );
                 let word_fill =
                     Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
+                let mut seek = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if !has_document {
                         ui.centered_and_justified(|ui| {
@@ -573,7 +662,16 @@ impl eframe::App for ReadAlong {
                             ui.set_width(page_width);
                             for (page_index, page) in pages.iter().enumerate() {
                                 let height = page.display_height(page_width);
-                                let (_, rect) = ui.allocate_space(Vec2::new(page_width, height));
+                                let response = ui.allocate_response(
+                                    Vec2::new(page_width, height),
+                                    egui::Sense::click(),
+                                );
+                                let rect = response.rect;
+                                if response.clicked() {
+                                    seek = response
+                                        .hover_pos()
+                                        .and_then(|pos| self.word_at(page_index, pos, page, rect));
+                                }
                                 if let Some(active) =
                                     first_active_box.filter(|b| b.page == page_index)
                                 {
@@ -622,6 +720,9 @@ impl eframe::App for ReadAlong {
                         self.last_scrolled = Some(current_sentence);
                     }
                 });
+                if let Some(at) = seek {
+                    self.start_at(at);
+                }
 
                 let ctx = ui.ctx();
                 let duration = self.book.as_ref().map(|b| b.duration).unwrap_or(1.0);
@@ -665,11 +766,48 @@ impl eframe::App for ReadAlong {
                                 .size(12.0),
                             );
                             ui.add_space(4.0);
-                            ui.add(round_button("1x", 40.0, false));
+                            for &rate in SPEEDS.iter() {
+                                let selected = (rate - self.speed).abs() < 0.01;
+                                let label = if rate == 1.0 {
+                                    "1x".to_string()
+                                } else {
+                                    format!("{rate}x")
+                                };
+                                let button = Button::new(RichText::new(label).size(12.0).color(
+                                    if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_gray(215)
+                                    },
+                                ))
+                                .min_size(Vec2::new(44.0, 30.0))
+                                .corner_radius(CornerRadius::same(15))
+                                .fill(if selected {
+                                    ACCENT
+                                } else {
+                                    Color32::from_rgb(48, 48, 48)
+                                })
+                                .stroke(Stroke::NONE);
+                                if ui.add(button).clicked() {
+                                    self.set_speed(rate);
+                                }
+                            }
                         });
                     });
             });
     }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ReadAlong",
+        options,
+        Box::new(|cc| Ok(Box::new(ReadAlong::new(cc)))),
+    )
 }
 
 #[cfg(test)]
@@ -717,6 +855,7 @@ mod smoke {
             samples: Vec::new(),
             sample_rate: 24_000,
             duration: 1.5,
+            cached: false,
         };
         assert_eq!(active(&book, 0.1), (0, Some(0)));
         assert_eq!(active(&book, 0.7), (0, Some(1)));
@@ -810,6 +949,56 @@ mod smoke {
     }
 
     #[test]
+    fn clicks_word_to_seek() {
+        let doc = PdfBook {
+            path: PathBuf::from("test.pdf"),
+            pages: vec![PageLayout {
+                width: 600.0,
+                height: 800.0,
+                rotation: 0,
+            }],
+            text: "Hello world".into(),
+            chars: vec![(
+                6,
+                7,
+                CharBox {
+                    page: 0,
+                    left: 70.0,
+                    bottom: 20.0,
+                    right: 80.0,
+                    top: 30.0,
+                },
+            )],
+        };
+        let book = Book {
+            sentences: vec![TimedSentence {
+                text: "Hello world".into(),
+                words: vec![TimedWord {
+                    start_byte: 6,
+                    end_byte: 11,
+                    start: 0.8,
+                    end: 1.2,
+                }],
+                start: 2.0,
+                start_byte: 0,
+            }],
+            samples: Vec::new(),
+            sample_rate: 24_000,
+            duration: 3.0,
+            cached: false,
+        };
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 800.0));
+        let clicked = word_at(&book, &doc, 0, egui::pos2(75.0, 775.0), &doc.pages[0], rect);
+        assert_eq!(clicked, Some(2.8));
+    }
+
+    #[test]
+    fn speed_conversion_matches_playback_timing() {
+        assert_eq!(playback_position(4.0, 2.0), 2.0);
+        assert_eq!(seek_position(2.0, 2.0), Duration::from_secs(1));
+    }
+
+    #[test]
     #[ignore = "manual: needs downloaded models and READALONG_SMOKE_PDF"]
     fn end_to_end() {
         let Ok(path) = std::env::var("READALONG_SMOKE_PDF") else {
@@ -866,16 +1055,4 @@ mod smoke {
             .iter()
             .all(|s| s.words.iter().all(|w| w.end > w.start)));
     }
-}
-
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "ReadAlong",
-        options,
-        Box::new(|cc| Ok(Box::new(ReadAlong::new(cc)))),
-    )
 }
