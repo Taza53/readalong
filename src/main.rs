@@ -11,6 +11,7 @@ use egui::{
 use pdf::{CharBox, PdfBook, Pdfium};
 use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::collections::HashMap;
+use std::fs;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -26,6 +27,55 @@ const ACCENT: Color32 = Color32::from_rgb(84, 86, 244);
 const SENTENCE_HL: Color32 = Color32::from_rgb(224, 227, 255);
 const WORD_HL: Color32 = Color32::from_rgb(171, 179, 254);
 const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+
+fn library_path() -> PathBuf {
+    voice::data_dir().join("library.txt")
+}
+
+fn load_library() -> Vec<PathBuf> {
+    load_library_from(&library_path())
+}
+
+fn load_library_from(path: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn save_library(library: &[PathBuf]) {
+    save_library_to(&library_path(), library);
+}
+
+fn save_library_to(path: &Path, library: &[PathBuf]) {
+    if let Some(parent) = path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!("Could not create app data directory: {e}");
+            return;
+        }
+    }
+    let text = library
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Err(e) = fs::write(path, text) {
+        eprintln!("Could not save PDF library: {e}");
+    }
+}
+
+fn format_time(seconds: f32) -> String {
+    let seconds = seconds.max(0.0) as u32;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
 
 enum PrepareMsg {
     Progress(usize, usize),
@@ -51,6 +101,7 @@ struct ReadAlong {
     last_scrolled: Option<usize>,
     sidebar_open: bool,
     speed: f32,
+    library: Vec<PathBuf>,
 }
 
 impl ReadAlong {
@@ -105,6 +156,7 @@ impl ReadAlong {
             last_scrolled: None,
             sidebar_open: true,
             speed: 1.0,
+            library: load_library(),
         };
         if !app.path.is_empty() {
             app.load();
@@ -118,6 +170,8 @@ impl ReadAlong {
             self.status = format!("Not a file: {}", path.display());
             return;
         }
+        let path = path.canonicalize().unwrap_or(path);
+        self.path = path.to_string_lossy().into_owned();
         if self.player.is_none() {
             self.status = "No audio output device is available.".to_string();
             return;
@@ -158,10 +212,14 @@ impl ReadAlong {
         }
         self.pdfium = Some(pdfium);
         self.document = Some(document);
+        if !self.library.contains(&path) {
+            self.library.push(path.clone());
+            save_library(&self.library);
+        }
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
-            let result = voice::prepare(&sentences, |done, total| {
+            let result = voice::prepare(&path, &sentences, |done, total| {
                 let _ = tx.send(PrepareMsg::Progress(done, total));
             });
             let _ = tx.send(PrepareMsg::Done(result.map_err(|e| format!("{e:#}"))));
@@ -186,13 +244,36 @@ impl ReadAlong {
                     if book.cached {
                         note.push_str(" (cached)");
                     }
+                    let path = PathBuf::from(&self.path);
+                    let sentences: Vec<(String, usize)> = book
+                        .sentences
+                        .iter()
+                        .map(|s| (s.text.clone(), s.start_byte))
+                        .collect();
+                    let mut samples = book.samples.clone();
+                    if (self.speed - 1.0).abs() >= 0.01 {
+                        match voice::stretched_audio(
+                            &path,
+                            &sentences,
+                            &book.samples,
+                            book.sample_rate,
+                            self.speed,
+                        ) {
+                            Ok(stretched) => samples = stretched,
+                            Err(e) => {
+                                note.push_str(" (speed reverted)");
+                                self.speed = 1.0;
+                                eprintln!("Pitch-preserving speed unavailable: {e:#}");
+                            }
+                        }
+                    }
                     self.status = format!("Ready: {} sentences{}", book.sentences.len(), note);
                     if let Some(handle) = &self.device {
                         self.playback_rate = handle.config().sample_rate().get();
                         self.play_audio = if book.sample_rate == self.playback_rate {
-                            book.samples.clone()
+                            samples
                         } else {
-                            resample(&book.samples, book.sample_rate, self.playback_rate)
+                            resample(&samples, book.sample_rate, self.playback_rate)
                         };
                     }
                     self.book = Some(book);
@@ -210,15 +291,47 @@ impl ReadAlong {
     fn position(&self) -> f32 {
         self.player
             .as_ref()
-            .map(|p| playback_position(p.get_pos().as_secs_f32(), self.speed))
+            .map(|p| p.get_pos().as_secs_f32())
             .unwrap_or(0.0)
     }
 
     fn set_speed(&mut self, speed: f32) {
-        self.speed = speed;
-        if let Some(player) = &self.player {
-            player.set_speed(speed);
+        if (speed - self.speed).abs() < 0.01 || self.book.is_none() {
+            return;
         }
+        let original = book_time(self.position(), self.speed);
+        let was_playing = self.playing;
+        let Some(book) = &self.book else { return };
+        let sentences: Vec<(String, usize)> = book
+            .sentences
+            .iter()
+            .map(|s| (s.text.clone(), s.start_byte))
+            .collect();
+        let path = PathBuf::from(&self.path);
+        let (samples, rate) = (book.samples.clone(), book.sample_rate);
+        let stretched = match voice::stretched_audio(&path, &sentences, &samples, rate, speed) {
+            Ok(stretched) => stretched,
+            Err(e) => {
+                self.status = format!("Could not change speed: {e:#}");
+                return;
+            }
+        };
+        let play_audio = if rate == self.playback_rate {
+            stretched
+        } else {
+            resample(&stretched, rate, self.playback_rate)
+        };
+        self.stop();
+        self.speed = speed;
+        self.play_audio = play_audio;
+        self.start_at(original);
+        if !was_playing {
+            if let Some(player) = &self.player {
+                player.pause();
+            }
+            self.playing = false;
+        }
+        self.status = format!("Speed {speed}x");
     }
 
     fn start_at(&mut self, seconds: f32) {
@@ -251,14 +364,14 @@ impl ReadAlong {
             player.pause();
             self.playing = false;
         } else {
-            let at = self.position();
+            let at = book_time(self.position(), self.speed);
             self.start_at(at);
         }
     }
 
     fn skip(&mut self, delta: isize) {
         let Some(book) = &self.book else { return };
-        let current = active(book, self.position()).0 as isize;
+        let current = active(book, book_time(self.position(), self.speed)).0 as isize;
         let target = (current + delta).clamp(0, book.sentences.len() as isize - 1) as usize;
         let at = book.sentences[target].start;
         self.start_at(at);
@@ -280,6 +393,27 @@ impl ReadAlong {
         self.play_audio.clear();
         self.last_scrolled = None;
         self.status = "Document closed.".to_string();
+    }
+
+    fn clear_cache(&mut self, pdf: &Path) {
+        let name = file_name(pdf);
+        match voice::clear_cache(pdf) {
+            Ok(()) => {
+                if Path::new(&self.path) == pdf {
+                    self.stop();
+                    self.book = None;
+                    self.document = None;
+                    self.textures.clear();
+                    self.play_audio.clear();
+                    self.receiver = None;
+                    self.last_scrolled = None;
+                    self.status = format!("Cache cleared for {name}. Reload to regenerate.");
+                } else {
+                    self.status = format!("Cache cleared for {name}.");
+                }
+            }
+            Err(e) => self.status = format!("Could not clear cache: {e:#}"),
+        }
     }
 
     fn highlight_boxes(
@@ -399,8 +533,8 @@ fn word_at(
     best.map(|(_, start)| start)
 }
 
-fn playback_position(elapsed: f32, speed: f32) -> f32 {
-    elapsed / speed
+fn book_time(elapsed: f32, speed: f32) -> f32 {
+    elapsed * speed
 }
 
 fn seek_position(seconds: f32, speed: f32) -> Duration {
@@ -468,7 +602,7 @@ impl eframe::App for ReadAlong {
 
         if self.playing {
             if let Some(book) = &self.book {
-                if self.position() >= book.duration - 0.01
+                if self.position() >= book.duration / self.speed - 0.01
                     || self.player.as_ref().is_some_and(|p| p.empty())
                 {
                     self.stop();
@@ -526,16 +660,44 @@ impl eframe::App for ReadAlong {
                     ui.label(RichText::new("LIBRARY").color(MUTED).size(11.0).strong());
                     ui.add_space(8.0);
                     ui.add_space(12.0);
-                    if self.book.is_some() {
-                        let title = Path::new(&self.path)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| self.path.clone());
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(title).color(Color32::WHITE).size(14.0));
-                        ui.add_space(12.0);
+                    if self.library.is_empty() {
+                        ui.label(RichText::new("No PDFs added yet").color(MUTED).size(13.0));
                     } else {
-                        ui.label(RichText::new("No document open").color(MUTED).size(13.0));
+                        for pdf in self.library.clone() {
+                            ui.horizontal(|ui| {
+                                let current = Path::new(&self.path) == pdf;
+                                let open = Button::new(
+                                    RichText::new(file_name(&pdf))
+                                        .color(if current {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_gray(215)
+                                        })
+                                        .size(13.0),
+                                )
+                                .min_size(Vec2::new(150.0, 26.0))
+                                .corner_radius(CornerRadius::same(8))
+                                .fill(if current {
+                                    Color32::from_rgb(58, 58, 58)
+                                } else {
+                                    Color32::from_rgb(42, 42, 42)
+                                })
+                                .stroke(Stroke::NONE);
+                                if ui.add(open).clicked() {
+                                    self.path = pdf.to_string_lossy().into_owned();
+                                    self.load();
+                                }
+                                let clear =
+                                    Button::new(RichText::new("clear").color(MUTED).size(11.0))
+                                        .min_size(Vec2::new(52.0, 26.0))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .fill(Color32::from_rgb(42, 42, 42))
+                                        .stroke(Stroke::NONE);
+                                if ui.add(clear).clicked() {
+                                    self.clear_cache(&pdf);
+                                }
+                            });
+                        }
                     }
 
                     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -619,10 +781,11 @@ impl eframe::App for ReadAlong {
                     });
 
                 let mut position = self.position();
+                let book_position = book_time(position, self.speed);
                 let (current_sentence, current_word) = self
                     .book
                     .as_ref()
-                    .map(|book| active(book, position))
+                    .map(|book| active(book, book_position))
                     .unwrap_or((0, None));
                 let pages = self
                     .document
@@ -725,7 +888,11 @@ impl eframe::App for ReadAlong {
                 }
 
                 let ctx = ui.ctx();
-                let duration = self.book.as_ref().map(|b| b.duration).unwrap_or(1.0);
+                let duration = self
+                    .book
+                    .as_ref()
+                    .map(|b| b.duration / self.speed)
+                    .unwrap_or(1.0);
                 egui::Window::new("playback-controls")
                     .title_bar(false)
                     .resizable(false)
@@ -751,16 +918,17 @@ impl eframe::App for ReadAlong {
                                 self.skip(1);
                             }
                             ui.add_space(6.0);
-                            let slider =
-                                egui::Slider::new(&mut position, 0.0..=duration).show_value(false);
+                            let slider = egui::Slider::new(&mut position, 0.0..=duration)
+                                .show_value(false)
+                                .trailing_fill(true);
                             if ui.add_sized(Vec2::new(260.0, 20.0), slider).changed() {
-                                self.start_at(position);
+                                self.start_at(book_time(position, self.speed));
                             }
                             ui.label(
                                 RichText::new(format!(
-                                    "{}:{:02}",
-                                    position as u32 / 60,
-                                    position as u32 % 60
+                                    "{} / {}",
+                                    format_time(position),
+                                    format_time(duration)
                                 ))
                                 .color(Color32::from_gray(220))
                                 .size(12.0),
@@ -994,8 +1162,36 @@ mod smoke {
 
     #[test]
     fn speed_conversion_matches_playback_timing() {
-        assert_eq!(playback_position(4.0, 2.0), 2.0);
+        assert_eq!(book_time(4.0, 2.0), 8.0);
         assert_eq!(seek_position(2.0, 2.0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn formats_current_and_total_time() {
+        assert_eq!(format_time(2.4), "0:02");
+        assert_eq!(format_time(65.0), "1:05");
+    }
+
+    #[test]
+    fn library_round_trips_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-library-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("library.txt");
+        save_library_to(
+            &path,
+            &[PathBuf::from("/tmp/one.pdf"), PathBuf::from("/tmp/two.pdf")],
+        );
+        assert_eq!(
+            load_library_from(&path),
+            [PathBuf::from("/tmp/one.pdf"), PathBuf::from("/tmp/two.pdf")]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1024,7 +1220,7 @@ mod smoke {
             .collect();
         println!("extracted {} chars from {path}", document.text.len());
         sentences.truncate(limit);
-        let book = voice::prepare(&sentences, |_, _| {}).unwrap();
+        let book = voice::prepare(Path::new(&path), &sentences, |_, _| {}).unwrap();
         println!(
             "sample rate: {}, duration: {:.2}s, sentences: {}",
             book.sample_rate,

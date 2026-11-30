@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -103,8 +103,8 @@ impl Phonemizer {
         }
     }
 
-    pub fn knows_mfa(&self, word: &str) -> bool {
-        self.mfa.contains(&Self::aligner_key(word))
+    pub fn knows_kokoro(&self, word: &str) -> bool {
+        self.kokoro.contains(&normalized(word))
     }
 
     /// Mirrors the forced aligner's tokenizer: lowercase, strip edge
@@ -134,17 +134,17 @@ impl Phonemizer {
             return found.clone();
         }
 
-        let known = key.chars().all(|c| c.is_ascii_digit())
-            || self.kokoro.contains(&key)
-            || self.mfa.contains(&key);
-        let espeak = (!known).then(|| self.espeak_pronunciation(&key)).flatten();
-        let mut out = if key.chars().all(|c| c.is_ascii_digit()) {
+        let digits = key.chars().all(|c| c.is_ascii_digit());
+        let espeak = (!digits && !self.kokoro.contains(&key))
+            .then(|| self.espeak_pronunciation(&key))
+            .flatten();
+        let mut out = if digits {
             let words = number_words(&key)
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             self.lexicon_pronunciation(&words)
-        } else if self.kokoro.contains(&key) || self.mfa.contains(&key) {
+        } else if self.kokoro.contains(&key) {
             self.lexicon_pronunciation(std::slice::from_ref(&key))
         } else {
             espeak
@@ -332,18 +332,15 @@ impl Phonemizer {
         out
     }
 
-    /// Writes a copy of the base aligner lexicon plus a pronunciation for every
-    /// word the base lexicon does not know, so alignment never falls back to `spn`.
+    /// Rewrites the base aligner lexicon with one espeak-backed pronunciation
+    /// for every word Kokoro's lexicon does not know. Replacing existing entries
+    /// matters: the base lexicon can contain a word with bad IPA that alignment
+    /// would otherwise keep using.
     pub fn augment_mfa_lexicon(&mut self, base: &Path, out: &Path, words: &[String]) -> Result<()> {
         let raw = fs::read_to_string(base)
             .with_context(|| format!("Could not read lexicon {}", base.display()))?;
-        let mut seen: HashSet<String> = raw
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .map(Self::aligner_key)
-            .collect();
-        fs::copy(base, out)?;
-        let mut file = OpenOptions::new().append(true).open(out)?;
+        let mut seen = HashSet::new();
+        let mut overrides = Vec::new();
         for word in words {
             let key = Self::aligner_key(word);
             if key.is_empty() || !seen.insert(key.clone()) {
@@ -353,6 +350,19 @@ impl Phonemizer {
             if phones.is_empty() {
                 return Err(anyhow!("No fallback pronunciation for {key}"));
             }
+            overrides.push((key, phones));
+        }
+
+        let replaced: HashSet<String> = overrides.iter().map(|(key, _)| key.clone()).collect();
+        let mut file = File::create(out)
+            .with_context(|| format!("Could not write lexicon {}", out.display()))?;
+        for line in raw.lines() {
+            let key = Self::aligner_key(line.split_whitespace().next().unwrap_or_default());
+            if !replaced.contains(&key) {
+                writeln!(file, "{line}")?;
+            }
+        }
+        for (key, phones) in overrides {
             writeln!(file, "{} {}", key, phones.join(" "))?;
         }
         Ok(())
@@ -628,6 +638,64 @@ mod tests {
             mfa_ipa_phones(ipa, &known),
             ["ɛ", "m", "ɛ", "s", "t", "iː", "ə", "v"]
         );
+    }
+
+    #[test]
+    #[ignore = "manual: needs downloaded lexicons and espeak-ng"]
+    fn espeak_pronounces_words_missing_from_kokoro() {
+        let dir = crate::voice::model_dir();
+        let mut p = Phonemizer::load(
+            &dir.join("kokoro-multi-lang-v1_1"),
+            &dir.join("english-mfa-v3.1.0"),
+        )
+        .unwrap();
+        assert!(!p.knows_kokoro("conclusions"));
+        let pronunciation = p.pronunciation("conclusions");
+        let spelled = p.lexicon_pronunciation(&p.subwords("conclusions")).kokoro;
+        assert!(!pronunciation.kokoro.is_empty());
+        assert_ne!(pronunciation.kokoro, spelled);
+    }
+
+    #[test]
+    fn mfa_only_words_are_not_kokoro_words() {
+        let p = Phonemizer::from_maps(&[], &[("conclusions", &["bad"])]);
+        assert!(!p.knows_kokoro("conclusions"));
+    }
+
+    #[test]
+    fn replaces_existing_mfa_entries_for_kokoro_oov_words() {
+        let letters: [(&str, &[&str]); 8] = [
+            ("c", &["x"]),
+            ("o", &["x"]),
+            ("n", &["x"]),
+            ("l", &["x"]),
+            ("u", &["x"]),
+            ("s", &["x"]),
+            ("i", &["x"]),
+            ("t", &["x"]),
+        ];
+        let mut p = Phonemizer::from_maps(&letters, &letters);
+
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-lexicon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.txt");
+        let out = dir.join("out.txt");
+        fs::write(&base, "conclusions bad phone\nother good\n").unwrap();
+
+        p.augment_mfa_lexicon(&base, &out, &["conclusions".to_string()])
+            .unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("conclusions bad phone"));
+        assert!(text.lines().any(|line| line.starts_with("conclusions x")));
+        assert!(text.contains("other good"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

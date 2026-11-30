@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub struct Book {
     pub sentences: Vec<TimedSentence>,
@@ -36,19 +37,21 @@ pub struct TimedWord {
     pub end: f32,
 }
 
-pub fn model_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
         });
-    base.join("readalong/models")
+    base.join("readalong")
+}
+
+pub fn model_dir() -> PathBuf {
+    data_dir().join("models")
 }
 
 fn cache_dir() -> PathBuf {
-    let mut dir = model_dir();
-    dir.pop();
-    dir.join("cache")
+    data_dir().join("cache")
 }
 
 fn require(dir: &Path, relative: &str) -> Result<PathBuf> {
@@ -63,10 +66,11 @@ fn require(dir: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 pub fn prepare(
+    pdf: &Path,
     sentences: &[(String, usize)],
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Book> {
-    if let Some(book) = load_cached(sentences) {
+    if let Some(book) = load_cached(pdf, sentences) {
         progress(sentences.len(), sentences.len());
         return Ok(book);
     }
@@ -76,17 +80,17 @@ pub fn prepare(
     let fa = dir.join("english-mfa-v3.1.0");
     let mut phonemizer = Phonemizer::load(&kokoro, &fa)?;
 
-    let mut oov = Vec::new();
+    let mut overrides = Vec::new();
     let mut seen = HashSet::new();
     for (text, _) in sentences {
         for (word, _) in phonemizer.spoken_words(text) {
-            if seen.insert(word.clone()) && !phonemizer.knows_mfa(&word) {
-                oov.push(word);
+            if seen.insert(word.clone()) && !phonemizer.knows_kokoro(&word) {
+                overrides.push(word);
             }
         }
     }
     let lexicon = fa.join("lexicon-readalong.txt");
-    phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &oov)?;
+    phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &overrides)?;
 
     let tts_config = OfflineTtsConfig {
         model: sherpa_onnx::OfflineTtsModelConfig {
@@ -177,15 +181,33 @@ pub fn prepare(
         progress(i + 1, sentences.len());
     }
 
-    if let Err(e) = save_cache(sentences, &book) {
+    if let Err(e) = save_cache(pdf, sentences, &book) {
         eprintln!("Audio cache was not saved: {e:#}");
     }
     Ok(book)
 }
 
-fn cache_key(sentences: &[(String, usize)]) -> u64 {
+fn pdf_id(pdf: &Path) -> String {
+    pdf.canonicalize()
+        .unwrap_or_else(|_| pdf.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn hash_str(value: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    "readalong-audio-cache-v1".hash(&mut hasher);
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cache_dir_for(pdf: &Path) -> PathBuf {
+    cache_dir().join(format!("{:016x}", hash_str(&pdf_id(pdf))))
+}
+
+fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    "readalong-audio-cache-v2".hash(&mut hasher);
+    pdf_id(pdf).hash(&mut hasher);
     "kokoro-multi-lang-v1_1".hash(&mut hasher);
     "english-mfa-v3.1.0".hash(&mut hasher);
     for (text, start) in sentences {
@@ -202,12 +224,16 @@ fn cache_files(dir: &Path, key: u64) -> (PathBuf, PathBuf) {
     )
 }
 
-fn load_cached(sentences: &[(String, usize)]) -> Option<Book> {
-    load_cached_from(&cache_dir(), sentences)
+fn speed_file(dir: &Path, key: u64, speed: f32) -> PathBuf {
+    dir.join(format!("{key:016x}-{speed:.2}.wav"))
 }
 
-fn load_cached_from(dir: &Path, sentences: &[(String, usize)]) -> Option<Book> {
-    let (wav, timings) = cache_files(dir, cache_key(sentences));
+fn load_cached(pdf: &Path, sentences: &[(String, usize)]) -> Option<Book> {
+    load_cached_from(&cache_dir_for(pdf), pdf, sentences)
+}
+
+fn load_cached_from(dir: &Path, pdf: &Path, sentences: &[(String, usize)]) -> Option<Book> {
+    let (wav, timings) = cache_files(dir, cache_key(pdf, sentences));
     let (samples, sample_rate) = read_wav(&wav).ok()?;
     let metadata = fs::read_to_string(timings).ok()?;
     let (sentences, duration) = parse_timings(&metadata, sentences, &samples, sample_rate)?;
@@ -220,13 +246,13 @@ fn load_cached_from(dir: &Path, sentences: &[(String, usize)]) -> Option<Book> {
     })
 }
 
-fn save_cache(sentences: &[(String, usize)], book: &Book) -> Result<()> {
-    save_cache_in(&cache_dir(), sentences, book)
+fn save_cache(pdf: &Path, sentences: &[(String, usize)], book: &Book) -> Result<()> {
+    save_cache_in(&cache_dir_for(pdf), pdf, sentences, book)
 }
 
-fn save_cache_in(dir: &Path, sentences: &[(String, usize)], book: &Book) -> Result<()> {
+fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &Book) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let (wav, timings) = cache_files(dir, cache_key(sentences));
+    let (wav, timings) = cache_files(dir, cache_key(pdf, sentences));
     write_wav(&wav, &book.samples, book.sample_rate)?;
     let mut file = File::create(timings)?;
     writeln!(
@@ -251,6 +277,79 @@ fn save_cache_in(dir: &Path, sentences: &[(String, usize)], book: &Book) -> Resu
                 word.start_byte, word.end_byte, word.start, word.end
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Rubber Band changes tempo without changing pitch. Rodio's speed adapter
+/// cannot do that, so speed variants are time-stretched and cached per PDF.
+pub fn stretched_audio(
+    pdf: &Path,
+    sentences: &[(String, usize)],
+    samples: &[f32],
+    sample_rate: u32,
+    speed: f32,
+) -> Result<Vec<f32>> {
+    stretched_audio_in(
+        &cache_dir_for(pdf),
+        pdf,
+        sentences,
+        samples,
+        sample_rate,
+        speed,
+    )
+}
+
+fn stretched_audio_in(
+    dir: &Path,
+    pdf: &Path,
+    sentences: &[(String, usize)],
+    samples: &[f32],
+    sample_rate: u32,
+    speed: f32,
+) -> Result<Vec<f32>> {
+    ensure!(speed.is_finite() && speed > 0.0, "Invalid playback speed");
+    if (speed - 1.0).abs() < 0.01 {
+        return Ok(samples.to_vec());
+    }
+
+    fs::create_dir_all(dir)?;
+    let key = cache_key(pdf, sentences);
+    let (wav, _) = cache_files(dir, key);
+    if !wav.is_file() {
+        write_wav(&wav, samples, sample_rate)?;
+    }
+
+    let out = speed_file(dir, key, speed);
+    if !out.is_file() {
+        let output = Command::new("rubberband")
+            .arg(format!("-T{speed}"))
+            .arg(&wav)
+            .arg(&out)
+            .output()
+            .context("rubberband is required for pitch-preserving speed")?;
+        ensure!(
+            output.status.success(),
+            "rubberband failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let (stretched, rate) = read_wav(&out)?;
+    ensure!(
+        rate == sample_rate,
+        "rubberband changed the sample rate from {sample_rate} to {rate}"
+    );
+    Ok(stretched)
+}
+
+pub fn clear_cache(pdf: &Path) -> Result<()> {
+    clear_cache_in(&cache_dir(), pdf)
+}
+
+fn clear_cache_in(root: &Path, pdf: &Path) -> Result<()> {
+    let dir = root.join(format!("{:016x}", hash_str(&pdf_id(pdf))));
+    if dir.is_dir() {
+        fs::remove_dir_all(dir)?;
     }
     Ok(())
 }
@@ -529,6 +628,7 @@ mod tests {
 
     #[test]
     fn round_trips_audio_cache() {
+        let pdf = Path::new("book.pdf");
         let sentences = [("Hello world".into(), 0usize), ("Again.".into(), 12)];
         let book = Book {
             sentences: vec![TimedSentence {
@@ -564,9 +664,9 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        save_cache_in(&dir, &sentences[..1], &book).unwrap();
+        save_cache_in(&dir, pdf, &sentences[..1], &book).unwrap();
 
-        let loaded = load_cached_from(&dir, &sentences[..1]).unwrap();
+        let loaded = load_cached_from(&dir, pdf, &sentences[..1]).unwrap();
         assert!(loaded.cached);
         assert_eq!(loaded.sample_rate, 24_000);
         assert_eq!(loaded.samples.len(), book.samples.len());
@@ -578,6 +678,69 @@ mod tests {
             ),
             (0.1, 0.9)
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clear_cache_removes_one_pdf_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-clear-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = root.join(format!("{:016x}", hash_str(&pdf_id(Path::new("one.pdf")))));
+        let second = root.join(format!("{:016x}", hash_str(&pdf_id(Path::new("two.pdf")))));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        clear_cache_in(&root, Path::new("one.pdf")).unwrap();
+        assert!(!first.exists());
+        assert!(second.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn speed_one_returns_source_samples() {
+        let samples = vec![0.0, 0.5, -0.5];
+        let out = stretched_audio(
+            Path::new("book.pdf"),
+            &[("Hello".into(), 0)],
+            &samples,
+            24_000,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(out, samples);
+    }
+
+    #[test]
+    #[ignore = "manual: needs rubberband"]
+    fn rubberband_shortens_audio_at_double_speed() {
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-stretch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rate = 24_000;
+        let samples: Vec<f32> = (0..rate)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / rate as f32).sin() * 0.2)
+            .collect();
+        let out = stretched_audio_in(
+            &dir,
+            Path::new("book.pdf"),
+            &[("Hello".into(), 0)],
+            &samples,
+            rate,
+            2.0,
+        )
+        .unwrap();
+        assert!(out.len() > 10_000 && out.len() < 14_000, "{}", out.len());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
