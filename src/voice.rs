@@ -305,9 +305,7 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
                 },
                 num_threads: std::thread::available_parallelism()
                     .map_or(1, |n| n.get().min(i32::MAX as usize) as i32),
-                provider: Some(
-                    std::env::var("READALONG_PROVIDER").unwrap_or_else(|_| "cpu".to_string()),
-                ),
+                provider: Some("cpu".to_string()),
                 ..Default::default()
             },
             ..Default::default()

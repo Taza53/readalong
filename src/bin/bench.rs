@@ -23,7 +23,11 @@ fn main() -> anyhow::Result<()> {
         offset += line.len() + 1;
     }
 
-    let backend = std::env::var("READALONG_PROVIDER").unwrap_or_else(|_| "cpu".to_string());
+    let backend = if std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi") {
+        "fastapi"
+    } else {
+        "cpu"
+    };
     let started = Instant::now();
     let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_| {})?;
     let wall = started.elapsed().as_secs_f64();

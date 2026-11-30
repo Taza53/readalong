@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixed-corpus TTS benchmark. Usage: scripts/bench.sh <cpu|migraphx|fastapi> [runs] [output.csv]
+# Fixed-corpus TTS benchmark. Usage: scripts/bench.sh <cpu|fastapi> [runs] [output.csv]
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,7 +11,6 @@ out=${3:-bench-results.csv}
 
 export SHERPA_ONNX_LIB_DIR=${SHERPA_ONNX_LIB_DIR:-/tmp/opencode/sherpa/lib}
 export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export READALONG_PROVIDER="$backend"
 if [[ "$backend" == "fastapi" ]]; then
   export READALONG_TTS=fastapi
 fi
