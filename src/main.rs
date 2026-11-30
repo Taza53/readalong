@@ -978,7 +978,7 @@ impl eframe::App for ReadAlong {
                     SENTENCE_HL.r(),
                     SENTENCE_HL.g(),
                     SENTENCE_HL.b(),
-                    135,
+                    150,
                 );
                 let word_fill =
                     Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
