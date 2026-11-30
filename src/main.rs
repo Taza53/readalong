@@ -672,32 +672,36 @@ impl eframe::App for ReadAlong {
                             }
                         });
                     });
-                    ui.add_space(24.0);
-                    ui.add_space(12.0);
+                    ui.add_space(32.0);
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        let add =
-                            Button::new(RichText::new("Add PDF").color(Color32::WHITE).strong())
-                                .min_size(Vec2::new(256.0, 40.0))
-                                .corner_radius(CornerRadius::same(20))
-                                .fill(ACCENT)
-                                .truncate();
-                        if ui.add(add).clicked() {
-                            self.status =
-                                "Drag a PDF onto the window, or paste a path below.".into();
-                        }
+                        ui.label(
+                            RichText::new("Drop a PDF onto the window, or paste a path below.")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
                     });
-                    ui.add_space(28.0);
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("LIBRARY").color(MUTED).size(11.0).strong());
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Library").color(MUTED).size(12.0).strong());
                     ui.add_space(8.0);
-                    ui.add_space(12.0);
                     if self.library.is_empty() {
                         ui.label(RichText::new("No PDFs added yet").color(MUTED).size(13.0));
                     } else {
                         for pdf in self.library.clone() {
                             ui.horizontal(|ui| {
+                                let row = ui.cursor().min;
+                                ui.add_space(4.0);
                                 let current = Path::new(&self.path) == pdf;
+                                if current {
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(row.x, row.y + 4.0),
+                                            Vec2::new(3.0, 18.0),
+                                        ),
+                                        1.5,
+                                        ACCENT,
+                                    );
+                                }
                                 let mut label = RichText::new(file_name(&pdf))
                                     .color(if current {
                                         Color32::WHITE
@@ -754,7 +758,7 @@ impl eframe::App for ReadAlong {
                                 self.load();
                             }
                         });
-                        ui.label(RichText::new("PDF PATH").color(MUTED).size(11.0).strong());
+                        ui.label(RichText::new("PDF path").color(MUTED).size(12.0).strong());
                     });
                 });
         }
@@ -794,18 +798,16 @@ impl eframe::App for ReadAlong {
                                 .corner_radius(CornerRadius::same(18))
                                 .inner_margin(Margin::symmetric(12, 7))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(title).color(Color32::WHITE).strong());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title).color(Color32::WHITE).strong(),
+                                        )
+                                        .truncate(),
+                                    );
                                 });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.add(pill("Close", 64.0)).clicked() {
                                     self.close_document();
-                                }
-                                if ui.add(pill("Contents", 78.0)).clicked() {
-                                    self.status =
-                                        "Contents panel is not in this local build.".into();
-                                }
-                                if ui.add(pill("Search", 68.0)).clicked() {
-                                    self.status = "Search is not in this local build.".into();
                                 }
                             });
                         });
