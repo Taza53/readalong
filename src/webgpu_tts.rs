@@ -125,28 +125,52 @@ fn low_pass(samples: &mut [f32], cutoff_hz: f32) {
     }
 }
 
-fn run_sessions(
-    encoder: &mut Session,
-    decoder: &mut Session,
-    tokens: &[i64],
-    voice: &[f32],
-) -> Result<Vec<f32>> {
-    let (ids, style_index) = plan(tokens, voice.len() / 256);
-    let style = &voice[style_index * 256..(style_index + 1) * 256];
+struct TensorData {
+    shape: Vec<i64>,
+    data: Vec<f32>,
+}
+
+struct Encoded {
+    features: TensorData,
+    reshape: TensorData,
+    reshape_1: TensorData,
+}
+
+struct EncodeRequest {
+    ids: Vec<i64>,
+    style: Vec<f32>,
+}
+
+fn encode(encoder: &mut Session, request: &EncodeRequest) -> Result<Encoded> {
     let speed = [1.0f32];
-    let mut encoded = encoder.run(ort::inputs![
-        "input_ids" => TensorRef::from_array_view(([1usize, ids.len()], &ids[..]))?,
-        "style" => TensorRef::from_array_view(([1usize, 256], style))?,
+    let mut outputs = encoder.run(ort::inputs![
+        "input_ids" => TensorRef::from_array_view(([1usize, request.ids.len()], &request.ids[..]))?,
+        "style" => TensorRef::from_array_view(([1usize, 256], &request.style[..]))?,
         "speed" => TensorRef::from_array_view(([1usize], &speed[..]))?,
     ])?;
-    let features = encoded.remove(ENC_FEATURES).context("encoder features")?;
-    let reshape = encoded.remove(ENC_RESHAPE).context("encoder reshape")?;
-    let reshape_1 = encoded.remove(ENC_RESHAPE_1).context("encoder reshape 1")?;
+    let mut take = |name: &str| -> Result<TensorData> {
+        let value = outputs
+            .remove(name)
+            .with_context(|| format!("encoder output {name}"))?;
+        let (shape, data) = value.try_extract_tensor::<f32>()?;
+        Ok(TensorData {
+            shape: shape.to_vec(),
+            data: data.to_vec(),
+        })
+    };
+    Ok(Encoded {
+        features: take(ENC_FEATURES)?,
+        reshape: take(ENC_RESHAPE)?,
+        reshape_1: take(ENC_RESHAPE_1)?,
+    })
+}
+
+fn decode(decoder: &mut Session, encoded: &Encoded, style: &[f32]) -> Result<Vec<f32>> {
     let outputs = decoder.run(ort::inputs![
         "style" => TensorRef::from_array_view(([1usize, 256], style))?,
-        ENC_FEATURES => features,
-        ENC_RESHAPE => reshape,
-        ENC_RESHAPE_1 => reshape_1,
+        ENC_FEATURES => TensorRef::from_array_view((&encoded.features.shape[..], &encoded.features.data[..]))?,
+        ENC_RESHAPE => TensorRef::from_array_view((&encoded.reshape.shape[..], &encoded.reshape.data[..]))?,
+        ENC_RESHAPE_1 => TensorRef::from_array_view((&encoded.reshape_1.shape[..], &encoded.reshape_1.data[..]))?,
     ])?;
     let (_, samples) = outputs[0].try_extract_tensor::<f32>()?;
     anyhow::ensure!(
@@ -157,12 +181,13 @@ fn run_sessions(
 }
 
 pub struct Kokoro {
-    encoder: Session,
     decoder: Session,
     decoder_model: PathBuf,
     gpu: bool,
     vocab: HashMap<char, i64>,
     voice: Vec<f32>,
+    requests: std::sync::mpsc::Sender<EncodeRequest>,
+    encoded: std::sync::mpsc::Receiver<Result<Encoded>>,
 }
 
 impl Kokoro {
@@ -189,11 +214,33 @@ impl Kokoro {
             }
         };
         let mut gpu = true;
-        if let Err(error) = run_sessions(&mut encoder, &mut decoder, &[43], &voice) {
+        let warm = encode(
+            &mut encoder,
+            &EncodeRequest {
+                ids: vec![0, 43, 0],
+                style: voice[..256].to_vec(),
+            },
+        )
+        .and_then(|encoded| decode(&mut decoder, &encoded, &voice[..256]));
+        if let Err(error) = warm {
             eprintln!("webgpu: GPU warmup failed ({error:#}); using the CPU provider");
             decoder = create_session(env, &decoder_model, false)?;
             gpu = false;
         }
+
+        // The encoder runs on its own thread so it can prepare the next sentence
+        // while the GPU decodes the current one.
+        let (requests, incoming) = std::sync::mpsc::channel();
+        let (encoded, results) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(request) = incoming.recv() {
+                let result = encode(&mut encoder, &request);
+                if encoded.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+
         eprintln!(
             "webgpu: {} loaded in {:?} ({})",
             decoder_model.display(),
@@ -201,12 +248,13 @@ impl Kokoro {
             if gpu { "WebGPU" } else { "CPU" }
         );
         Ok(Self {
-            encoder,
             decoder,
             decoder_model,
             gpu,
             vocab,
             voice,
+            requests,
+            encoded: results,
         })
     }
 
@@ -214,28 +262,71 @@ impl Kokoro {
         SAMPLE_RATE
     }
 
+    fn request(&self, ids: &[i64], style_index: usize) -> Result<()> {
+        let style = self.voice[style_index * 256..(style_index + 1) * 256].to_vec();
+        self.requests
+            .send(EncodeRequest {
+                ids: ids.to_vec(),
+                style,
+            })
+            .context("encoder thread stopped")
+    }
+
+    fn decode_encoded(&mut self, encoded: &Encoded, style_index: usize) -> Result<Vec<f32>> {
+        let style = &self.voice[style_index * 256..(style_index + 1) * 256];
+        match decode(&mut self.decoder, encoded, style) {
+            Ok(samples) => Ok(samples),
+            Err(error) if self.gpu => {
+                eprintln!("webgpu: GPU inference failed ({error:#}); using the CPU provider");
+                self.decoder = create_session(ort_env()?, &self.decoder_model, false)?;
+                self.gpu = false;
+                decode(&mut self.decoder, encoded, style)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn synthesize(&mut self, phonemes: &[i32]) -> Result<Vec<f32>> {
         let tokens = map_tokens(&self.vocab, phonemes);
         let mut samples = Vec::new();
         for chunk in split_tokens(&tokens) {
-            match run_sessions(&mut self.encoder, &mut self.decoder, chunk, &self.voice) {
-                Ok(chunk_samples) => samples.extend(chunk_samples),
-                Err(error) if self.gpu => {
-                    eprintln!("webgpu: GPU inference failed ({error:#}); using the CPU provider");
-                    self.decoder = create_session(ort_env()?, &self.decoder_model, false)?;
-                    self.gpu = false;
-                    samples.extend(run_sessions(
-                        &mut self.encoder,
-                        &mut self.decoder,
-                        chunk,
-                        &self.voice,
-                    )?);
-                }
-                Err(error) => return Err(error),
-            }
+            let (ids, style_index) = plan(chunk, self.voice.len() / 256);
+            self.request(&ids, style_index)?;
+            let encoded = self.encoded.recv().context("encoder thread stopped")??;
+            samples.extend(self.decode_encoded(&encoded, style_index)?);
         }
         low_pass(&mut samples, FILTER_HZ);
         Ok(samples)
+    }
+
+    /// Synthesizes several sentences, keeping the CPU encoder one sentence ahead
+    /// of the GPU decoder.
+    pub fn synthesize_batch(&mut self, sentences: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        let mut items: Vec<(usize, Vec<i64>, usize)> = Vec::new();
+        for (index, phonemes) in sentences.iter().enumerate() {
+            let tokens = map_tokens(&self.vocab, phonemes);
+            for chunk in split_tokens(&tokens) {
+                let (ids, style_index) = plan(chunk, self.voice.len() / 256);
+                items.push((index, ids, style_index));
+            }
+        }
+        let mut out = vec![Vec::new(); sentences.len()];
+        if items.is_empty() {
+            return Ok(out);
+        }
+        self.request(&items[0].1, items[0].2)?;
+        for (i, (sentence, _, style_index)) in items.iter().enumerate() {
+            if let Some(next) = items.get(i + 1) {
+                self.request(&next.1, next.2)?;
+            }
+            let encoded = self.encoded.recv().context("encoder thread stopped")??;
+            let samples = self.decode_encoded(&encoded, *style_index)?;
+            out[*sentence].extend(samples);
+        }
+        for samples in &mut out {
+            low_pass(samples, FILTER_HZ);
+        }
+        Ok(out)
     }
 }
 

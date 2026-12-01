@@ -280,6 +280,22 @@ impl Tts {
             Self::WebGpu(tts) => Ok((tts.synthesize(&phonemes)?, tts.sample_rate())),
         }
     }
+
+    fn synthesize_batch(&mut self, sentences: &[(String, Vec<i32>)]) -> Result<Vec<Vec<f32>>> {
+        match self {
+            Self::Sherpa(_) => {
+                let mut out = Vec::with_capacity(sentences.len());
+                for (text, phonemes) in sentences {
+                    out.push(self.synthesize(text, phonemes.clone())?.0);
+                }
+                Ok(out)
+            }
+            Self::WebGpu(tts) => {
+                let phonemes: Vec<Vec<i32>> = sentences.iter().map(|(_, p)| p.clone()).collect();
+                tts.synthesize_batch(&phonemes)
+            }
+        }
+    }
 }
 
 struct Resources {
@@ -399,12 +415,30 @@ fn synthesize_chunk(
         cached: false,
     };
 
+    let batch_started = std::time::Instant::now();
+    let batch = if let Some(tts) = tts.as_deref_mut() {
+        let items: Vec<(String, Vec<i32>)> = sentences
+            .iter()
+            .map(|(text, _)| (text.clone(), phonemizer.phonemes(text)))
+            .collect();
+        Some(
+            tts.synthesize_batch(&items)
+                .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?,
+        )
+    } else {
+        None
+    };
+    if batch.is_some() {
+        *tts_time += batch_started.elapsed();
+    }
+
     for (i, (text, start_byte)) in sentences.iter().enumerate() {
         let sentence_started = std::time::Instant::now();
-        let (samples, rate) = if let Some(tts) = tts.as_deref_mut() {
-            let phonemes = phonemizer.phonemes(text);
-            tts.synthesize(text, phonemes)
-                .with_context(|| format!("Kokoro failed on sentence {}", first_done + i))?
+        let (samples, rate) = if let Some(batch) = &batch {
+            (
+                batch[i].clone(),
+                tts.as_deref().map_or(24_000, Tts::sample_rate),
+            )
         } else {
             (
                 synthesize_fastapi(text)
@@ -412,7 +446,9 @@ fn synthesize_chunk(
                 24_000,
             )
         };
-        *tts_time += sentence_started.elapsed();
+        if batch.is_none() {
+            *tts_time += sentence_started.elapsed();
+        }
         let align_started = std::time::Instant::now();
         let duration = samples.len() as f32 / rate as f32;
 
