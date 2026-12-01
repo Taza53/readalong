@@ -287,21 +287,18 @@ impl Kokoro {
     }
 
     pub fn synthesize(&mut self, phonemes: &[i32]) -> Result<Vec<f32>> {
-        let tokens = map_tokens(&self.vocab, phonemes);
-        let mut samples = Vec::new();
-        for chunk in split_tokens(&tokens) {
-            let (ids, style_index) = plan(chunk, self.voice.len() / 256);
-            self.request(&ids, style_index)?;
-            let encoded = self.encoded.recv().context("encoder thread stopped")??;
-            samples.extend(self.decode_encoded(&encoded, style_index)?);
-        }
-        low_pass(&mut samples, FILTER_HZ);
-        Ok(samples)
+        let mut out = Vec::new();
+        self.synthesize_batch(&[phonemes.to_vec()], |_, samples| out.extend(samples))?;
+        Ok(out)
     }
 
     /// Synthesizes several sentences, keeping the CPU encoder one sentence ahead
-    /// of the GPU decoder.
-    pub fn synthesize_batch(&mut self, sentences: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+    /// of the GPU decoder and emitting each sentence as soon as it is ready.
+    pub fn synthesize_batch(
+        &mut self,
+        sentences: &[Vec<i32>],
+        mut emit: impl FnMut(usize, Vec<f32>),
+    ) -> Result<()> {
         let mut items: Vec<(usize, Vec<i64>, usize)> = Vec::new();
         for (index, phonemes) in sentences.iter().enumerate() {
             let tokens = map_tokens(&self.vocab, phonemes);
@@ -310,10 +307,10 @@ impl Kokoro {
                 items.push((index, ids, style_index));
             }
         }
-        let mut out = vec![Vec::new(); sentences.len()];
         if items.is_empty() {
-            return Ok(out);
+            return Ok(());
         }
+        let mut out = vec![Vec::new(); sentences.len()];
         self.request(&items[0].1, items[0].2)?;
         for (i, (sentence, _, style_index)) in items.iter().enumerate() {
             if let Some(next) = items.get(i + 1) {
@@ -322,11 +319,13 @@ impl Kokoro {
             let encoded = self.encoded.recv().context("encoder thread stopped")??;
             let samples = self.decode_encoded(&encoded, *style_index)?;
             out[*sentence].extend(samples);
+            if items.get(i + 1).is_none_or(|next| next.0 != *sentence) {
+                let mut samples = std::mem::take(&mut out[*sentence]);
+                low_pass(&mut samples, FILTER_HZ);
+                emit(*sentence, samples);
+            }
         }
-        for samples in &mut out {
-            low_pass(samples, FILTER_HZ);
-        }
-        Ok(out)
+        Ok(())
     }
 }
 
