@@ -58,18 +58,29 @@ fetch_file kokoro-v1_0-tokenizer.json "$V1_URL/tokenizer.json" \
 fetch_file kokoro-v1_0-config.json "$V1_URL/config.json" \
   df34b4f930b23447cd4dc410fabfb42eb3f24e803e6c3f97d618fb359380a36f \
   "$KOKORO_V1/config.json"
-SPLIT_URL=https://huggingface.co/safwan-o/Kokoro-82M-split-ONNX/resolve/main
-fetch_file kokoro-webgpu-enc.onnx "$SPLIT_URL/enc.onnx" \
-  c7d12d0ac666d809ffa49162023b822854a43185195a9f5e82c1d4ac605db680 \
-  "$KOKORO_V1/onnx/enc.onnx"
-fetch_file dec_webgpu_fp16.onnx "$SPLIT_URL/dec_webgpu_fp16.onnx" \
-  19571ca8e3018edbe70ffb1294a4040f4c31ceb025a1eb11398e5bf49fa8a50e \
-  "$KOKORO_V1/onnx/dec_webgpu_fp16.onnx"
+fetch_file kokoro-v1_0-model.onnx "$V1_URL/onnx/model.onnx" \
+  8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb \
+  "$KOKORO_V1/onnx/model.onnx"
+fetch_file kokoro-v1_0-af_heart.bin "$V1_URL/voices/af_heart.bin" \
+  d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b \
+  "$KOKORO_V1/voices/af_heart.bin"
+
+# Donor for the two WebGPU-safe Conv subgraphs; the rest of the graph is the
+# original model above (the split decoder's STFT patch adds a 9.6 kHz hum).
+DONOR_SHA=0764688114c098f6cfcfadc50ae3b44a4279b3daa9a7e5f3726eaa54649976a3
+fetch dec_webgpu.onnx \
+  https://huggingface.co/safwan-o/Kokoro-82M-split-ONNX/resolve/main/dec_webgpu.onnx \
+  "$DONOR_SHA"
+PATCHED="$KOKORO_V1/onnx/model-webgpu.onnx"
+if [[ ! -f "$PATCHED" ]] || ! echo "07e9d5858ceccc3b8b735a2857a5725cb4b2ae7a3cf84d2525991c8e0266a245  $PATCHED" | sha256sum -c --status; then
+  if ! python3 -c 'import onnx' >/dev/null 2>&1; then
+    echo "Python package 'onnx' is required: python3 -m pip install onnx" >&2
+    exit 1
+  fi
+  python3 "$(dirname "$0")/patch-webgpu-model.py" \
+    "$KOKORO_V1/onnx/model.onnx" "$CACHE/dec_webgpu.onnx" "$PATCHED"
+fi
 tar -xjf "$CACHE/kokoro-multi-lang-v1_1.tar.bz2" -C "$DATA_DIR"
-# af_maple is v1.1 speaker 0 in sherpa's voices.bin; the v1.0 ONNX repo has no af_maple.bin.
-mkdir -p "$KOKORO_V1/voices"
-head -c $((510 * 256 * 4)) "$DATA_DIR/kokoro-multi-lang-v1_1/voices.bin" \
-  > "$KOKORO_V1/voices/af_maple.bin"
 tar -xjf "$CACHE/english-mfa-v3.1.0.tar.bz2" -C "$DATA_DIR"
 mkdir -p "$DATA_DIR/pdfium"
 tar -xzf "$CACHE/pdfium-linux-x64.tgz" -C "$DATA_DIR/pdfium" --strip-components=1

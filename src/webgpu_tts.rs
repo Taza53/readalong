@@ -10,11 +10,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub const SAMPLE_RATE: u32 = 24_000;
-const VOICE: &str = "af_maple";
+const VOICE: &str = "af_heart";
+const FILTER_HZ: f32 = 6_000.0;
 const MAX_TOKENS: usize = 510;
-const ENC_FEATURES: &str = "/encoder/MatMul_1_output_0";
-const ENC_RESHAPE: &str = "/encoder/Reshape_output_0";
-const ENC_RESHAPE_1: &str = "/encoder/Reshape_1_output_0";
 
 pub fn enabled() -> bool {
     std::env::var("READALONG_TTS").ok().as_deref() == Some("webgpu")
@@ -22,7 +20,7 @@ pub fn enabled() -> bool {
 
 /// Identifies the audio this backend produces, for the audio cache key.
 pub fn identity() -> String {
-    format!("webgpu-split-v1_0-edb0d8b:dec-fp16-src-cpu-lp4000x2:{VOICE}")
+    format!("webgpu-v1_0-07e9d585-lp6000x2:{VOICE}")
 }
 
 fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
@@ -41,36 +39,6 @@ fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
     Ok(map)
 }
 
-const DECODER_CPU_NODES: &str = "/decoder/decoder/decode.3/pool/ConvTranspose,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul_input_cast0,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul,\
-/decoder/decoder/generator/m_source/l_sin_gen/Greater_input_cast0,\
-/decoder/decoder/generator/m_source/l_sin_gen/Greater,\
-/decoder/decoder/generator/m_source/l_sin_gen/Cast,\
-/decoder/decoder/generator/m_source/l_sin_gen/Div,\
-/decoder/decoder/generator/m_source/l_sin_gen/Div_output_cast0,\
-/decoder/decoder/generator/m_source/l_sin_gen/Floor_input_cast0,\
-/decoder/decoder/generator/m_source/l_sin_gen/Floor,\
-/decoder/decoder/generator/m_source/l_sin_gen/Sub_input_cast0,\
-/decoder/decoder/generator/m_source/l_sin_gen/Sub,\
-/decoder/decoder/generator/m_source/l_sin_gen/Transpose,\
-/decoder/decoder/generator/m_source/l_sin_gen/Resize,\
-/decoder/decoder/generator/m_source/l_sin_gen/Transpose_1,\
-/decoder/decoder/generator/m_source/l_sin_gen/CumSum,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul_2,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul_3,\
-/decoder/decoder/generator/m_source/l_sin_gen/Transpose_2,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul_4,\
-/decoder/decoder/generator/m_source/l_sin_gen/Resize_1,\
-/decoder/decoder/generator/m_source/l_sin_gen/Transpose_3,\
-/decoder/decoder/generator/m_source/l_sin_gen/Sin,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul_5,\
-/decoder/decoder/generator/m_source/l_sin_gen/Mul_6,\
-/decoder/decoder/generator/m_source/l_linear/MatMul,\
-/decoder/decoder/generator/m_source/l_linear/Add,\
-/decoder/decoder/generator/m_source/l_tanh/Tanh,\
-/decoder/decoder/generator/istft/stft/ConvTranspose";
-
 fn ort_env() -> Result<&'static ort::environment::Environment> {
     static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
     if let Some(env) = ENV.get() {
@@ -86,7 +54,6 @@ pub(crate) fn create_session(
     env: &ort::environment::Environment,
     model: &Path,
     gpu: bool,
-    force_cpu_nodes: &str,
 ) -> Result<Session> {
     let mut builder = Session::builder(env)
         .map_err(|e| anyhow!(e.to_string()))?
@@ -95,12 +62,8 @@ pub(crate) fn create_session(
         .with_intra_threads(12)
         .map_err(|e| anyhow!(e.to_string()))?;
     if gpu {
-        let mut ep = ep::WebGPU::default();
-        if !force_cpu_nodes.is_empty() {
-            ep = ep.with_force_cpu_node_names(force_cpu_nodes.into());
-        }
         builder = builder
-            .with_execution_providers([ep.build()])
+            .with_execution_providers([ep::WebGPU::default().build()])
             .map_err(|e| anyhow!(e.to_string()))?;
     }
     builder
@@ -149,46 +112,26 @@ fn low_pass(samples: &mut [f32], cutoff_hz: f32) {
     }
 }
 
-fn run_sessions(
-    encoder: &mut Session,
-    decoder: &mut Session,
-    tokens: &[i64],
-    voice: &[f32],
-) -> Result<Vec<f32>> {
+fn run(session: &mut Session, tokens: &[i64], voice: &[f32]) -> Result<Vec<f32>> {
     let (ids, style_index) = plan(tokens, voice.len() / 256);
     let style = &voice[style_index * 256..(style_index + 1) * 256];
     let speed = [1.0f32];
-    let mut encoded = encoder.run(ort::inputs![
+    let outputs = session.run(ort::inputs![
         "input_ids" => TensorRef::from_array_view(([1usize, ids.len()], &ids[..]))?,
         "style" => TensorRef::from_array_view(([1usize, 256], style))?,
         "speed" => TensorRef::from_array_view(([1usize], &speed[..]))?,
-    ])?;
-    let features = encoded.remove(ENC_FEATURES).context("encoder features")?;
-    let reshape = encoded.remove(ENC_RESHAPE).context("encoder reshape")?;
-    let reshape_1 = encoded.remove(ENC_RESHAPE_1).context("encoder reshape 1")?;
-    let outputs = decoder.run(ort::inputs![
-        "style" => TensorRef::from_array_view(([1usize, 256], style))?,
-        ENC_FEATURES => features,
-        ENC_RESHAPE => reshape,
-        ENC_RESHAPE_1 => reshape_1,
     ])?;
     let (_, samples) = outputs[0].try_extract_tensor::<f32>()?;
     anyhow::ensure!(
         samples.iter().all(|sample| sample.is_finite()),
         "model returned non-finite audio"
     );
-    let mut samples = samples.to_vec();
-    // The split v1.0 decoder emits a ~9.6 kHz vocoder hump (fp16 decoder, GPU or CPU).
-    // Cutting at 4 kHz twice tames it; a gentler cut leaves it audible. This is a
-    // workaround, not parity with FastAPI/CPU.
-    low_pass(&mut samples, 4_000.0);
-    Ok(samples)
+    Ok(samples.to_vec())
 }
 
 pub struct Kokoro {
-    encoder: Session,
-    decoder: Session,
-    decoder_model: PathBuf,
+    session: Session,
+    model: PathBuf,
     gpu: bool,
     vocab: HashMap<char, i64>,
     voice: Vec<f32>,
@@ -196,8 +139,7 @@ pub struct Kokoro {
 
 impl Kokoro {
     pub fn load(model_dir: &Path) -> Result<Self> {
-        let encoder_model = model_dir.join("onnx/enc.onnx");
-        let decoder_model = model_dir.join("onnx/dec_webgpu_fp16.onnx");
+        let model = model_dir.join("onnx/model-webgpu.onnx");
         let vocab = load_vocab(&model_dir.join("tokenizer.json"))?;
         let bytes = std::fs::read(model_dir.join(format!("voices/{VOICE}.bin")))?;
         anyhow::ensure!(bytes.len() % (256 * 4) == 0, "bad voice file size");
@@ -208,42 +150,32 @@ impl Kokoro {
 
         let started = Instant::now();
         let env = ort_env()?;
-        let encoder = create_session(env, &encoder_model, false, "")?;
-        let (decoder, gpu) = match create_session(env, &decoder_model, true, DECODER_CPU_NODES) {
-            Ok(session) => (session, true),
+        let mut session = match create_session(env, &model, true) {
+            Ok(session) => session,
             Err(error) => {
                 eprintln!("webgpu: GPU session failed ({error:#}); using the CPU provider");
-                (create_session(env, &decoder_model, false, "")?, false)
+                create_session(env, &model, false)?
             }
         };
-        let mut kokoro = Self {
-            encoder,
-            decoder,
-            decoder_model,
-            gpu,
-            vocab,
-            voice,
-        };
-        if kokoro.gpu {
-            let warm = run_sessions(
-                &mut kokoro.encoder,
-                &mut kokoro.decoder,
-                &[43],
-                &kokoro.voice,
-            );
-            if let Err(error) = warm {
-                eprintln!("webgpu: GPU warmup failed ({error:#}); using the CPU provider");
-                kokoro.decoder = create_session(ort_env()?, &kokoro.decoder_model, false, "")?;
-                kokoro.gpu = false;
-            }
+        let mut gpu = true;
+        if let Err(error) = run(&mut session, &[43], &voice) {
+            eprintln!("webgpu: GPU warmup failed ({error:#}); using the CPU provider");
+            session = create_session(env, &model, false)?;
+            gpu = false;
         }
         eprintln!(
             "webgpu: {} loaded in {:?} ({})",
-            kokoro.decoder_model.display(),
+            model.display(),
             started.elapsed(),
-            if kokoro.gpu { "WebGPU" } else { "CPU" }
+            if gpu { "WebGPU" } else { "CPU" }
         );
-        Ok(kokoro)
+        Ok(Self {
+            session,
+            model,
+            gpu,
+            vocab,
+            voice,
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -264,23 +196,18 @@ impl Kokoro {
 
         let mut samples = Vec::new();
         for chunk in split_tokens(&tokens) {
-            let result = run_sessions(&mut self.encoder, &mut self.decoder, chunk, &self.voice);
-            match result {
+            match run(&mut self.session, chunk, &self.voice) {
                 Ok(chunk_samples) => samples.extend(chunk_samples),
                 Err(error) if self.gpu => {
                     eprintln!("webgpu: GPU inference failed ({error:#}); using the CPU provider");
-                    self.decoder = create_session(ort_env()?, &self.decoder_model, false, "")?;
+                    self.session = create_session(ort_env()?, &self.model, false)?;
                     self.gpu = false;
-                    samples.extend(run_sessions(
-                        &mut self.encoder,
-                        &mut self.decoder,
-                        chunk,
-                        &self.voice,
-                    )?);
+                    samples.extend(run(&mut self.session, chunk, &self.voice)?);
                 }
                 Err(error) => return Err(error),
             }
         }
+        low_pass(&mut samples, FILTER_HZ);
         Ok(samples)
     }
 }

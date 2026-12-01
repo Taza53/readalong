@@ -20,10 +20,12 @@ shows a visible progress bar with current/total time and plays cached audio at
 
 ```sh
 cargo build --release
-bash scripts/setup-models.sh   # one-time download, ~600 MB, stored outside git
+bash scripts/setup-models.sh   # one-time download, ~550 MB, stored outside git
 ```
 
-`espeak-ng` and `rubberband` must be installed. Models, the English lexicons
+`espeak-ng` and `rubberband` must be installed. Setup also needs
+`python3 -m pip install onnx` to generate the WebGPU model (a further 311 MB on
+disk). Models, the English lexicons
 and the PDFium shared library go to `~/.local/share/readalong/models`
 (`$XDG_DATA_HOME` overrides it). Generated audio, word timings and speed
 variants are cached in per-PDF directories under `~/.local/share/readalong/cache`
@@ -68,19 +70,20 @@ on ROCm 7.2 hosts. `scripts/start-fastapi.sh` runs the source install with
 READALONG_TTS=webgpu cargo run --release -- /path/to/book.pdf
 ```
 
-This uses a Kokoro v1.0 fp32 encoder on CPU and a WebGPU-safe fp16 decoder on
-ONNX Runtime 1.31's WebGPU execution provider (Dawn to Vulkan). The ORT build is
-downloaded by Cargo and needs no ROCm runtime. The split models come from
-`safwan-o/Kokoro-82M-split-ONNX` and the voice is `af_maple`, taken from the v1.1
-sherpa `voices.bin`. Quality currently trails FastAPI on RDNA.
+This runs one ORT session on the original Kokoro v1.0 graph through ONNX
+Runtime's WebGPU execution provider (Dawn to Vulkan); the ORT build is fetched by
+Cargo and needs no ROCm runtime. Setup grafts two `ConvTranspose→Conv` subgraphs
+from `safwan-o/Kokoro-82M-split-ONNX` onto the unpatched `onnx-community` model —
+the split graph's replacement STFT adds a 9.6 kHz hum, so only the convolutions
+are borrowed. The voice is `af_heart`, and a gentle 6 kHz low-pass keeps the
+vocoder's top end in line with FastAPI.
 
-The decoder's harmonic source generator (`m_source`, including fp16 `CumSum`/`Sin`
-phase accumulation) and the wide-stride output `ConvTranspose` stages run on CPU
-to avoid RDNA WebGPU vocoder artifacts. The remaining 72 decoder convolutions run
-on GPU. Phonemization, MFA alignment, PDF rendering, click-to-seek and speed
-control are unchanged. Input lengths stay natural, with no per-shape GPU
-compilation; inputs over Kokoro's 510-phoneme limit are split at spaces instead
-of being truncated. Audio is cached separately per backend.
+If the GPU session cannot be created or produces bad audio, the backend falls
+back to ORT's CPU provider. On this machine WebGPU is correct but slower than
+CPU, so FastAPI remains the default. Phonemization, MFA alignment, PDF rendering,
+click-to-seek and speed control are unchanged. Inputs over Kokoro's 510-phoneme
+limit are split at spaces instead of being truncated. Audio is cached separately
+per backend.
 
 ## Tests
 
