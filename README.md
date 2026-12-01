@@ -78,7 +78,9 @@ unpatched `onnx-community` decoder — the split graph's replacement STFT adds a
 9.6 kHz hum, so only the convolutions are borrowed. The voice is `af_heart`, and
 a gentle 6 kHz low-pass keeps the vocoder's top end in line with FastAPI. This
 path is faster than both FastAPI and the sherpa CPU backend here, but FastAPI
-remains the default.
+remains the default. The fp16 ONNX models are deliberately not used: with the
+real STFT they produce non-finite audio on WebGPU, and the split fp16 graph
+replaces that STFT with a version that adds a 9.6 kHz hum.
 
 If the GPU session cannot be created or produces bad audio, the decoder falls
 back to ORT's CPU provider. Phonemization, MFA alignment, PDF rendering,
