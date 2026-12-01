@@ -70,17 +70,18 @@ on ROCm 7.2 hosts. `scripts/start-fastapi.sh` runs the source install with
 READALONG_TTS=webgpu cargo run --release -- /path/to/book.pdf
 ```
 
-This runs one ORT session on the original Kokoro v1.0 graph through ONNX
-Runtime's WebGPU execution provider (Dawn to Vulkan); the ORT build is fetched by
-Cargo and needs no ROCm runtime. Setup grafts two `ConvTranspose→Conv` subgraphs
-from `safwan-o/Kokoro-82M-split-ONNX` onto the unpatched `onnx-community` model —
-the split graph's replacement STFT adds a 9.6 kHz hum, so only the convolutions
-are borrowed. The voice is `af_heart`, and a gentle 6 kHz low-pass keeps the
-vocoder's top end in line with FastAPI.
+The Kokoro v1.0 encoder runs on CPU (it is slower on WebGPU) and the decoder runs
+through ONNX Runtime's WebGPU execution provider (Dawn to Vulkan); the ORT build
+is fetched by Cargo and needs no ROCm runtime. Setup grafts two
+`ConvTranspose→Conv` subgraphs from `safwan-o/Kokoro-82M-split-ONNX` onto the
+unpatched `onnx-community` decoder — the split graph's replacement STFT adds a
+9.6 kHz hum, so only the convolutions are borrowed. The voice is `af_heart`, and
+a gentle 6 kHz low-pass keeps the vocoder's top end in line with FastAPI. This
+path is faster than both FastAPI and the sherpa CPU backend here, but FastAPI
+remains the default.
 
-If the GPU session cannot be created or produces bad audio, the backend falls
-back to ORT's CPU provider. On this machine WebGPU is correct but slower than
-CPU, so FastAPI remains the default. Phonemization, MFA alignment, PDF rendering,
+If the GPU session cannot be created or produces bad audio, the decoder falls
+back to ORT's CPU provider. Phonemization, MFA alignment, PDF rendering,
 click-to-seek and speed control are unchanged. Inputs over Kokoro's 510-phoneme
 limit are split at spaces instead of being truncated. Audio is cached separately
 per backend.

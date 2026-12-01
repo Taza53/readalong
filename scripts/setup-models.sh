@@ -64,15 +64,17 @@ fetch_file kokoro-v1_0-model.onnx "$V1_URL/onnx/model.onnx" \
 fetch_file kokoro-v1_0-af_heart.bin "$V1_URL/voices/af_heart.bin" \
   d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b \
   "$KOKORO_V1/voices/af_heart.bin"
+SPLIT_URL=https://huggingface.co/safwan-o/Kokoro-82M-split-ONNX/resolve/main
+fetch_file kokoro-webgpu-enc.onnx "$SPLIT_URL/enc.onnx" \
+  c7d12d0ac666d809ffa49162023b822854a43185195a9f5e82c1d4ac605db680 \
+  "$KOKORO_V1/onnx/enc.onnx"
 
-# Donor for the two WebGPU-safe Conv subgraphs; the rest of the graph is the
+# Donor for the two WebGPU-safe Conv subgraphs; the rest of the decoder is the
 # original model above (the split decoder's STFT patch adds a 9.6 kHz hum).
 DONOR_SHA=0764688114c098f6cfcfadc50ae3b44a4279b3daa9a7e5f3726eaa54649976a3
-fetch dec_webgpu.onnx \
-  https://huggingface.co/safwan-o/Kokoro-82M-split-ONNX/resolve/main/dec_webgpu.onnx \
-  "$DONOR_SHA"
-PATCHED="$KOKORO_V1/onnx/model-webgpu.onnx"
-if [[ ! -f "$PATCHED" ]] || ! echo "07e9d5858ceccc3b8b735a2857a5725cb4b2ae7a3cf84d2525991c8e0266a245  $PATCHED" | sha256sum -c --status; then
+fetch dec_webgpu.onnx "$SPLIT_URL/dec_webgpu.onnx" "$DONOR_SHA"
+PATCHED="$KOKORO_V1/onnx/dec_webgpu.onnx"
+if [[ ! -f "$PATCHED" ]] || ! echo "a03c5b0c64da6bc93495e82788e5601daf6226bcc44ff83e2e66f4a31811d93b  $PATCHED" | sha256sum -c --status; then
   if ! python3 -c 'import onnx' >/dev/null 2>&1; then
     echo "Python package 'onnx' is required: python3 -m pip install onnx" >&2
     exit 1
