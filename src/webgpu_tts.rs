@@ -42,6 +42,16 @@ fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
     Ok(map)
 }
 
+/// The phonemizer uses the v1.1 token set, which has phonemes (e.g. '/') that
+/// the v1.0 ONNX vocab does not. Drop those rather than failing a whole book.
+fn map_tokens(vocab: &HashMap<char, i64>, phonemes: &[i32]) -> Vec<i64> {
+    phonemes
+        .iter()
+        .filter_map(|codepoint| char::from_u32(*codepoint as u32))
+        .filter_map(|ch| vocab.get(&ch).copied())
+        .collect()
+}
+
 fn ort_env() -> Result<&'static ort::environment::Environment> {
     static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
     if let Some(env) = ENV.get() {
@@ -205,17 +215,7 @@ impl Kokoro {
     }
 
     pub fn synthesize(&mut self, phonemes: &[i32]) -> Result<Vec<f32>> {
-        let mut tokens = Vec::with_capacity(phonemes.len());
-        for codepoint in phonemes {
-            let ch = char::from_u32(*codepoint as u32)
-                .ok_or_else(|| anyhow!("bad phoneme codepoint {codepoint}"))?;
-            let id = self
-                .vocab
-                .get(&ch)
-                .ok_or_else(|| anyhow!("no Kokoro v1.0 token for phoneme {ch:?}"))?;
-            tokens.push(*id);
-        }
-
+        let tokens = map_tokens(&self.vocab, phonemes);
         let mut samples = Vec::new();
         for chunk in split_tokens(&tokens) {
             match run_sessions(&mut self.encoder, &mut self.decoder, chunk, &self.voice) {
@@ -241,7 +241,17 @@ impl Kokoro {
 
 #[cfg(test)]
 mod tests {
-    use super::{low_pass, plan, split_tokens, SAMPLE_RATE};
+    use super::{low_pass, map_tokens, plan, split_tokens, SAMPLE_RATE};
+    use std::collections::HashMap;
+
+    #[test]
+    fn drops_phonemes_outside_the_v1_0_vocab() {
+        let vocab = [('a', 43), (' ', 16)]
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let phones = ['/', 'a', ' '].map(|ch| ch as i32);
+        assert_eq!(map_tokens(&vocab, &phones), [43, 16]);
+    }
 
     #[test]
     fn low_pass_attenuates_the_vocoder_hump() {
