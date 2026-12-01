@@ -6,6 +6,8 @@ mod phonemes;
 mod text;
 #[path = "../voice.rs"]
 mod voice;
+#[path = "../webgpu_tts.rs"]
+mod webgpu_tts;
 
 use std::path::Path;
 use std::time::Instant;
@@ -23,10 +25,10 @@ fn main() -> anyhow::Result<()> {
         offset += line.len() + 1;
     }
 
-    let backend = if std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi") {
-        "fastapi"
-    } else {
-        "cpu"
+    let backend = match std::env::var("READALONG_TTS").ok().as_deref() {
+        Some("cpu") => "cpu",
+        Some("webgpu") => "webgpu",
+        _ => "fastapi",
     };
     let started = Instant::now();
     let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_| {})?;
@@ -62,5 +64,6 @@ fn main() -> anyhow::Result<()> {
         book.samples.len(),
         book.sample_rate
     );
+    voice::stop_fastapi();
     Ok(())
 }

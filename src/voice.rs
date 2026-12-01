@@ -251,9 +251,40 @@ fn is_fastapi_pid(pid: &str, cmdline: &[u8]) -> bool {
     cmdline.contains("start-fastapi.sh") || cmdline.contains("uvicorn api.src.main:app")
 }
 
+enum Tts {
+    Sherpa(OfflineTts),
+    WebGpu(Box<crate::webgpu_tts::Kokoro>),
+}
+
+impl Tts {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Sherpa(tts) => tts.sample_rate() as u32,
+            Self::WebGpu(tts) => tts.sample_rate(),
+        }
+    }
+
+    fn synthesize(&mut self, text: &str, phonemes: Vec<i32>) -> Result<(Vec<f32>, u32)> {
+        match self {
+            Self::Sherpa(tts) => {
+                let generation = GenerationConfig {
+                    sid: 0,
+                    phoneme_codepoints: Some(vec![phonemes]),
+                    ..Default::default()
+                };
+                let audio = tts
+                    .generate_with_config(text, &generation, None::<fn(&[f32], f32) -> bool>)
+                    .ok_or_else(|| anyhow!("Kokoro produced no audio"))?;
+                Ok((audio.samples().to_vec(), audio.sample_rate() as u32))
+            }
+            Self::WebGpu(tts) => Ok((tts.synthesize(&phonemes)?, tts.sample_rate())),
+        }
+    }
+}
+
 struct Resources {
     phonemizer: Phonemizer,
-    tts: Option<OfflineTts>,
+    tts: Option<Tts>,
     aligner: ForcedAligner,
 }
 
@@ -275,8 +306,16 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let lexicon = fa.join("lexicon-readalong.txt");
     phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &overrides)?;
 
+    let tts_mode = std::env::var("READALONG_TTS").ok();
+    let use_webgpu = tts_mode.as_deref() == Some("webgpu");
     let tts = if fastapi_enabled() {
         None
+    } else if use_webgpu {
+        let started = std::time::Instant::now();
+        let tts = crate::webgpu_tts::Kokoro::load(&dir.join("kokoro-v1_0-onnx"))
+            .context("Could not create Kokoro WebGPU TTS")?;
+        eprintln!("tts create: {:?}", started.elapsed());
+        Some(Tts::WebGpu(Box::new(tts)))
     } else {
         let tts_config = OfflineTtsConfig {
             model: sherpa_onnx::OfflineTtsModelConfig {
@@ -313,7 +352,7 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
         let tts_create = std::time::Instant::now();
         let tts = OfflineTts::create(&tts_config).context("Could not create Kokoro TTS")?;
         eprintln!("tts create: {:?}", tts_create.elapsed());
-        Some(tts)
+        Some(Tts::Sherpa(tts))
     };
 
     let fa_config = ForcedAlignerConfig {
@@ -346,7 +385,7 @@ fn synthesize_chunk(
     total: usize,
     base_duration: f32,
     phonemizer: &mut Phonemizer,
-    tts: Option<&OfflineTts>,
+    mut tts: Option<&mut Tts>,
     aligner: &ForcedAligner,
     tts_time: &mut std::time::Duration,
     align_time: &mut std::time::Duration,
@@ -355,23 +394,17 @@ fn synthesize_chunk(
     let mut chunk = Book {
         sentences: Vec::new(),
         samples: Vec::new(),
-        sample_rate: tts.map_or(24_000, |tts| tts.sample_rate() as u32),
+        sample_rate: tts.as_deref().map_or(24_000, Tts::sample_rate),
         duration: 0.0,
         cached: false,
     };
 
     for (i, (text, start_byte)) in sentences.iter().enumerate() {
         let sentence_started = std::time::Instant::now();
-        let (samples, rate) = if let Some(tts) = tts {
-            let generation = GenerationConfig {
-                sid: 0,
-                phoneme_codepoints: Some(vec![phonemizer.phonemes(text)]),
-                ..Default::default()
-            };
-            let audio = tts
-                .generate_with_config(text, &generation, None::<fn(&[f32], f32) -> bool>)
-                .with_context(|| format!("Kokoro failed on sentence {}", first_done + i))?;
-            (audio.samples().to_vec(), audio.sample_rate())
+        let (samples, rate) = if let Some(tts) = tts.as_deref_mut() {
+            let phonemes = phonemizer.phonemes(text);
+            tts.synthesize(text, phonemes)
+                .with_context(|| format!("Kokoro failed on sentence {}", first_done + i))?
         } else {
             (
                 synthesize_fastapi(text)
@@ -390,7 +423,7 @@ fn synthesize_chunk(
             .collect::<Vec<_>>()
             .join(" ");
         let stream = aligner.create_stream();
-        stream.accept_waveform(rate, &samples);
+        stream.accept_waveform(rate as i32, &samples);
         let intervals = match aligner.compute(&stream, &align_text) {
             Some(result) => result
                 .tiers
@@ -475,7 +508,7 @@ pub fn prepare(
             total,
             book.duration,
             &mut res.phonemizer,
-            res.tts.as_ref(),
+            res.tts.as_mut(),
             &res.aligner,
             &mut tts_time,
             &mut align_time,
@@ -535,6 +568,8 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     // Audio differs per backend, so never reuse one backend's cache for another.
     if fastapi_enabled() {
         "kokoro-fastapi-af_heart".hash(&mut hasher);
+    } else if crate::webgpu_tts::enabled() {
+        crate::webgpu_tts::identity().hash(&mut hasher);
     } else {
         "kokoro-multi-lang-v1_1".hash(&mut hasher);
     }

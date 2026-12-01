@@ -2,6 +2,7 @@ mod pdf;
 mod phonemes;
 mod text;
 mod voice;
+mod webgpu_tts;
 
 use eframe::egui;
 use egui::{
