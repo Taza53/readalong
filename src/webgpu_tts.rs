@@ -72,7 +72,7 @@ pub(crate) fn create_session(
         .map_err(|e| anyhow!(e.to_string()))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow!(e.to_string()))?
-        .with_intra_threads(12)
+        .with_intra_threads(std::thread::available_parallelism().map_or(12, |n| n.get()))
         .map_err(|e| anyhow!(e.to_string()))?;
     if gpu {
         builder = builder
