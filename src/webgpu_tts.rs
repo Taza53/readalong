@@ -4,7 +4,7 @@ use ort::{
     session::{builder::GraphOptimizationLevel, Session},
     value::TensorRef,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -16,6 +16,7 @@ const MAX_TOKENS: usize = 510;
 const ENC_FEATURES: &str = "/encoder/MatMul_1_output_0";
 const ENC_RESHAPE: &str = "/encoder/Reshape_output_0";
 const ENC_RESHAPE_1: &str = "/encoder/Reshape_1_output_0";
+const ENCODERS: usize = 4;
 
 pub fn enabled() -> bool {
     std::env::var("READALONG_TTS").ok().as_deref() == Some("webgpu")
@@ -137,6 +138,7 @@ struct Encoded {
 }
 
 struct EncodeRequest {
+    seq: usize,
     ids: Vec<i64>,
     style: Vec<f32>,
 }
@@ -180,14 +182,31 @@ fn decode(decoder: &mut Session, encoded: &Encoded, style: &[f32]) -> Result<Vec
     Ok(samples.to_vec())
 }
 
+/// Returns encoded features in request order, even when workers finish out of order.
+fn take_encoded(
+    results: &std::sync::mpsc::Receiver<(usize, Result<Encoded>)>,
+    pending: &mut BTreeMap<usize, Result<Encoded>>,
+    next: &mut usize,
+) -> Result<Encoded> {
+    loop {
+        if let Some(result) = pending.remove(next) {
+            *next += 1;
+            return result;
+        }
+        let (seq, result) = results.recv().context("encoder threads stopped")?;
+        pending.insert(seq, result);
+    }
+}
+
 pub struct Kokoro {
     decoder: Session,
     decoder_model: PathBuf,
     gpu: bool,
     vocab: HashMap<char, i64>,
     voice: Vec<f32>,
-    requests: std::sync::mpsc::Sender<EncodeRequest>,
-    encoded: std::sync::mpsc::Receiver<Result<Encoded>>,
+    requests: Vec<std::sync::mpsc::Sender<EncodeRequest>>,
+    encoded: std::sync::mpsc::Receiver<(usize, Result<Encoded>)>,
+    next_worker: usize,
 }
 
 impl Kokoro {
@@ -204,8 +223,12 @@ impl Kokoro {
 
         let started = Instant::now();
         let env = ort_env()?;
-        // The encoder is faster on CPU; only the decoder goes through WebGPU.
-        let mut encoder = create_session(env, &encoder_model, false)?;
+        // The encoders run on CPU; only the decoder goes through WebGPU. Several
+        // encoder sessions let queries from consecutive sentences run in parallel.
+        let mut encoders = Vec::with_capacity(ENCODERS);
+        for _ in 0..ENCODERS {
+            encoders.push(create_session(env, &encoder_model, false)?);
+        }
         let mut decoder = match create_session(env, &decoder_model, true) {
             Ok(session) => session,
             Err(error) => {
@@ -215,8 +238,9 @@ impl Kokoro {
         };
         let mut gpu = true;
         let warm = encode(
-            &mut encoder,
+            &mut encoders[0],
             &EncodeRequest {
+                seq: 0,
                 ids: vec![0, 43, 0],
                 style: voice[..256].to_vec(),
             },
@@ -228,18 +252,26 @@ impl Kokoro {
             gpu = false;
         }
 
-        // The encoder runs on its own thread so it can prepare the next sentence
-        // while the GPU decodes the current one.
-        let (requests, incoming) = std::sync::mpsc::channel();
-        let (encoded, results) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            while let Ok(request) = incoming.recv() {
-                let result = encode(&mut encoder, &request);
-                if encoded.send(result).is_err() {
-                    break;
+        // Each encoder owns a thread; their results are reordered by sequence
+        // number before being handed to the decoder.
+        let (results, incoming_results) = std::sync::mpsc::channel();
+        let mut requests: Vec<std::sync::mpsc::Sender<EncodeRequest>> =
+            Vec::with_capacity(ENCODERS);
+        for mut encoder in encoders {
+            let (request_tx, incoming) = std::sync::mpsc::channel();
+            requests.push(request_tx);
+            let results = results.clone();
+            std::thread::spawn(move || {
+                while let Ok(request) = incoming.recv() {
+                    let seq = request.seq;
+                    let result = encode(&mut encoder, &request);
+                    if results.send((seq, result)).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
+        drop(results);
 
         eprintln!(
             "webgpu: {} loaded in {:?} ({})",
@@ -254,7 +286,8 @@ impl Kokoro {
             vocab,
             voice,
             requests,
-            encoded: results,
+            encoded: incoming_results,
+            next_worker: 0,
         })
     }
 
@@ -262,14 +295,16 @@ impl Kokoro {
         SAMPLE_RATE
     }
 
-    fn request(&self, ids: &[i64], style_index: usize) -> Result<()> {
+    fn request(&mut self, seq: usize, ids: &[i64], style_index: usize) -> Result<()> {
         let style = self.voice[style_index * 256..(style_index + 1) * 256].to_vec();
-        self.requests
-            .send(EncodeRequest {
-                ids: ids.to_vec(),
-                style,
-            })
-            .context("encoder thread stopped")
+        let tx = &self.requests[self.next_worker % self.requests.len()];
+        self.next_worker += 1;
+        tx.send(EncodeRequest {
+            seq,
+            ids: ids.to_vec(),
+            style,
+        })
+        .context("encoder thread stopped")
     }
 
     fn decode_encoded(&mut self, encoded: &Encoded, style_index: usize) -> Result<Vec<f32>> {
@@ -289,18 +324,20 @@ impl Kokoro {
     pub fn synthesize(&mut self, phonemes: &[i32]) -> Result<Vec<f32>> {
         let tokens = map_tokens(&self.vocab, phonemes);
         let mut samples = Vec::new();
-        for chunk in split_tokens(&tokens) {
+        let mut pending = BTreeMap::new();
+        let mut next_seq = 0;
+        for (issued, chunk) in split_tokens(&tokens).into_iter().enumerate() {
             let (ids, style_index) = plan(chunk, self.voice.len() / 256);
-            self.request(&ids, style_index)?;
-            let encoded = self.encoded.recv().context("encoder thread stopped")??;
+            self.request(issued, &ids, style_index)?;
+            let encoded = take_encoded(&self.encoded, &mut pending, &mut next_seq)?;
             samples.extend(self.decode_encoded(&encoded, style_index)?);
         }
         low_pass(&mut samples, FILTER_HZ);
         Ok(samples)
     }
 
-    /// Synthesizes several sentences, keeping the CPU encoder one sentence ahead
-    /// of the GPU decoder.
+    /// Synthesizes several sentences, keeping four CPU encodes ahead of the GPU
+    /// decoder.
     pub fn synthesize_batch(&mut self, sentences: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
         let mut items: Vec<(usize, Vec<i64>, usize)> = Vec::new();
         for (index, phonemes) in sentences.iter().enumerate() {
@@ -314,14 +351,20 @@ impl Kokoro {
         if items.is_empty() {
             return Ok(out);
         }
-        self.request(&items[0].1, items[0].2)?;
+        let prefetch = ENCODERS.min(items.len());
+        let mut pending = BTreeMap::new();
+        let mut next_seq = 0;
+        for (i, item) in items.iter().take(prefetch).enumerate() {
+            self.request(i, &item.1, item.2)?;
+        }
         for (i, (sentence, _, style_index)) in items.iter().enumerate() {
-            if let Some(next) = items.get(i + 1) {
-                self.request(&next.1, next.2)?;
-            }
-            let encoded = self.encoded.recv().context("encoder thread stopped")??;
+            let encoded = take_encoded(&self.encoded, &mut pending, &mut next_seq)?;
             let samples = self.decode_encoded(&encoded, *style_index)?;
             out[*sentence].extend(samples);
+            let next = i + prefetch;
+            if next < items.len() {
+                self.request(next, &items[next].1, items[next].2)?;
+            }
         }
         for samples in &mut out {
             low_pass(samples, FILTER_HZ);
