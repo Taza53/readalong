@@ -24,9 +24,17 @@ const BG: Color32 = Color32::from_rgb(18, 18, 18);
 const SIDEBAR: Color32 = Color32::from_rgb(25, 25, 25);
 const PANEL: Color32 = Color32::from_rgb(36, 36, 36);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
+const TEXT_SOFT: Color32 = Color32::from_gray(220);
+const WIDGET_BG: Color32 = Color32::from_rgb(48, 48, 48);
+const WIDGET_HOVER: Color32 = Color32::from_rgb(58, 58, 58);
+const WIDGET_ACTIVE: Color32 = Color32::from_rgb(72, 72, 72);
+const SLIDER_TRACK: Color32 = Color32::from_gray(96);
+const CONTROL_BG: Color32 = Color32::from_rgba_unmultiplied_const(31, 31, 31, 235);
+const CONTROL_STROKE: Color32 = Color32::from_rgb(64, 64, 64);
 const ACCENT: Color32 = Color32::from_rgb(84, 86, 244);
-const SENTENCE_HL: Color32 = Color32::from_rgb(224, 227, 255);
-const WORD_HL: Color32 = Color32::from_rgb(171, 179, 254);
+// Indigo-family tints so the highlight and the accent read as one system.
+const SENTENCE_HL: Color32 = Color32::from_rgb(222, 224, 255);
+const WORD_HL: Color32 = Color32::from_rgb(172, 174, 254);
 const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 fn library_path() -> PathBuf {
@@ -119,9 +127,9 @@ impl ReadAlong {
         visuals.panel_fill = SIDEBAR;
         visuals.extreme_bg_color = PANEL;
         visuals.widgets.noninteractive.bg_fill = SIDEBAR;
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(48, 48, 48);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 58, 58);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(72, 72, 72);
+        visuals.widgets.inactive.bg_fill = WIDGET_BG;
+        visuals.widgets.hovered.bg_fill = WIDGET_HOVER;
+        visuals.widgets.active.bg_fill = WIDGET_ACTIVE;
         visuals.selection.bg_fill = ACCENT;
         cc.egui_ctx.set_visuals(visuals);
 
@@ -729,25 +737,10 @@ fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
     (index, word)
 }
 
-fn pill(label: &str, width: f32) -> Button<'_> {
-    Button::new(
-        RichText::new(label)
-            .color(Color32::from_gray(225))
-            .size(13.0),
-    )
-    .min_size(Vec2::new(width, 30.0))
-    .corner_radius(CornerRadius::same(15))
-    .truncate()
-}
-
 fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
     let button = Button::new(
         RichText::new(label)
-            .color(if accent {
-                Color32::WHITE
-            } else {
-                Color32::from_gray(235)
-            })
+            .color(if accent { Color32::WHITE } else { TEXT_SOFT })
             .size(13.0),
     )
     .min_size(Vec2::new(width, 40.0))
@@ -758,6 +751,70 @@ fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
     } else {
         button
     }
+}
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    ChevronLeft,
+    ChevronRight,
+    Close,
+}
+
+/// A painter-drawn icon on a plain hit area: no button chrome, no icon dependency.
+fn glyph_button(ui: &mut egui::Ui, glyph: Glyph, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    if response.hovered() {
+        painter.circle_filled(rect.center(), rect.height() * 0.5, WIDGET_HOVER);
+    }
+    let stroke = Stroke::new(2.0, if response.hovered() { TEXT_SOFT } else { color });
+    let (c, r) = (rect.center(), rect.height() * 0.5);
+    match glyph {
+        Glyph::ChevronLeft => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + r * 0.22, c.y - r * 0.42),
+                    egui::pos2(c.x - r * 0.18, c.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r * 0.18, c.y),
+                    egui::pos2(c.x + r * 0.22, c.y + r * 0.42),
+                ],
+                stroke,
+            );
+        }
+        Glyph::ChevronRight => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r * 0.22, c.y - r * 0.42),
+                    egui::pos2(c.x + r * 0.18, c.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + r * 0.18, c.y),
+                    egui::pos2(c.x - r * 0.22, c.y + r * 0.42),
+                ],
+                stroke,
+            );
+        }
+        Glyph::Close => {
+            let d = r * 0.34;
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y + d), egui::pos2(c.x + d, c.y - d)],
+                stroke,
+            );
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 impl eframe::App for ReadAlong {
@@ -808,11 +865,7 @@ impl eframe::App for ReadAlong {
                                 .strong(),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close = Button::new(RichText::new("<").color(MUTED))
-                                .min_size(Vec2::new(26.0, 26.0))
-                                .corner_radius(CornerRadius::same(13))
-                                .truncate();
-                            if ui.add(close).clicked() {
+                            if glyph_button(ui, Glyph::ChevronLeft, MUTED).clicked() {
                                 self.sidebar_open = false;
                             }
                         });
@@ -848,11 +901,7 @@ impl eframe::App for ReadAlong {
                                     );
                                 }
                                 let mut label = RichText::new(file_name(&pdf))
-                                    .color(if current {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_gray(215)
-                                    })
+                                    .color(if current { Color32::WHITE } else { TEXT_SOFT })
                                     .size(13.0);
                                 if current {
                                     label = label.strong();
@@ -869,10 +918,12 @@ impl eframe::App for ReadAlong {
                                 }
                                 open.on_hover_text(pdf.to_string_lossy());
                                 let clear = ui.add_sized(
-                                    Vec2::new(52.0, 26.0),
-                                    Button::new(RichText::new("Clear").color(MUTED).size(11.0))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .truncate(),
+                                    Vec2::new(84.0, 26.0),
+                                    Button::new(
+                                        RichText::new("Delete audio").color(MUTED).size(11.0),
+                                    )
+                                    .corner_radius(CornerRadius::same(8))
+                                    .truncate(),
                                 );
                                 if clear.clicked() {
                                     self.clear_cache(&pdf);
@@ -921,11 +972,7 @@ impl eframe::App for ReadAlong {
                         ui.horizontal_centered(|ui| {
                             ui.add_space(8.0);
                             if !self.sidebar_open {
-                                let open = Button::new(RichText::new(">").color(MUTED))
-                                    .min_size(Vec2::new(26.0, 26.0))
-                                    .corner_radius(CornerRadius::same(13))
-                                    .truncate();
-                                if ui.add(open).clicked() {
+                                if glyph_button(ui, Glyph::ChevronRight, MUTED).clicked() {
                                     self.sidebar_open = true;
                                 }
                                 ui.add_space(8.0);
@@ -939,7 +986,7 @@ impl eframe::App for ReadAlong {
                                 "No document".to_string()
                             };
                             Frame::new()
-                                .fill(Color32::from_rgb(48, 48, 48))
+                                .fill(WIDGET_BG)
                                 .corner_radius(CornerRadius::same(18))
                                 .inner_margin(Margin::symmetric(12, 7))
                                 .show(ui, |ui| {
@@ -951,7 +998,10 @@ impl eframe::App for ReadAlong {
                                     );
                                 });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(pill("Close", 64.0)).clicked() {
+                                if glyph_button(ui, Glyph::Close, MUTED)
+                                    .on_hover_text("Close document")
+                                    .clicked()
+                                {
                                     self.close_document();
                                 }
                             });
@@ -1103,10 +1153,10 @@ impl eframe::App for ReadAlong {
                     .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
                     .frame(
                         Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(31, 31, 31, 235))
+                            .fill(CONTROL_BG)
                             .corner_radius(CornerRadius::same(20))
                             .inner_margin(Margin::symmetric(12, 8))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(64, 64, 64))),
+                            .stroke(Stroke::new(1.0, CONTROL_STROKE)),
                     )
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
@@ -1122,7 +1172,7 @@ impl eframe::App for ReadAlong {
                             }
                             ui.add_space(6.0);
                             ui.scope(|ui| {
-                                ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(96);
+                                ui.visuals_mut().widgets.inactive.bg_fill = SLIDER_TRACK;
                                 let slider = egui::Slider::new(&mut position, 0.0..=duration)
                                     .show_value(false)
                                     .trailing_fill(true);
@@ -1136,7 +1186,7 @@ impl eframe::App for ReadAlong {
                                     format_time(position),
                                     format_time(duration)
                                 ))
-                                .color(Color32::from_gray(220))
+                                .color(TEXT_SOFT)
                                 .size(12.0),
                             );
                             ui.add_space(4.0);
@@ -1147,13 +1197,13 @@ impl eframe::App for ReadAlong {
                                 } else {
                                     format!("{rate}x")
                                 };
-                                let button = Button::new(RichText::new(label).size(12.0).color(
-                                    if selected {
+                                let button = Button::new(
+                                    RichText::new(label).size(12.0).color(if selected {
                                         Color32::WHITE
                                     } else {
-                                        Color32::from_gray(215)
-                                    },
-                                ))
+                                        TEXT_SOFT
+                                    }),
+                                )
                                 .min_size(Vec2::new(44.0, 30.0))
                                 .corner_radius(CornerRadius::same(15))
                                 .truncate();
