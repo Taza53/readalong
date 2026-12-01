@@ -28,7 +28,6 @@ const TEXT_SOFT: Color32 = Color32::from_gray(220);
 const WIDGET_BG: Color32 = Color32::from_rgb(48, 48, 48);
 const WIDGET_HOVER: Color32 = Color32::from_rgb(58, 58, 58);
 const WIDGET_ACTIVE: Color32 = Color32::from_rgb(72, 72, 72);
-const SLIDER_TRACK: Color32 = Color32::from_gray(96);
 const CONTROL_BG: Color32 = Color32::from_rgba_unmultiplied_const(31, 31, 31, 235);
 const CONTROL_STROKE: Color32 = Color32::from_rgb(64, 64, 64);
 const ACCENT: Color32 = Color32::from_rgb(84, 86, 244);
@@ -130,7 +129,9 @@ impl ReadAlong {
         visuals.widgets.inactive.bg_fill = WIDGET_BG;
         visuals.widgets.hovered.bg_fill = WIDGET_HOVER;
         visuals.widgets.active.bg_fill = WIDGET_ACTIVE;
-        visuals.selection.bg_fill = ACCENT;
+        // Neutral selection: the accent stays on the play CTA and the karaoke
+        // highlight, and this is also the slider's trailing fill color.
+        visuals.selection.bg_fill = WIDGET_ACTIVE;
         cc.egui_ctx.set_visuals(visuals);
 
         let (device, player): (Option<MixerDeviceSink>, Option<Player>) =
@@ -744,7 +745,7 @@ fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
             .size(13.0),
     )
     .min_size(Vec2::new(width, 40.0))
-    .corner_radius(CornerRadius::same(20))
+    .corner_radius(CornerRadius::same(8))
     .truncate();
     if accent {
         button.fill(ACCENT)
@@ -853,11 +854,17 @@ impl eframe::App for ReadAlong {
         if self.sidebar_open {
             egui::Panel::left("sidebar")
                 .exact_size(280.0)
-                .frame(Frame::new().fill(SIDEBAR).stroke(Stroke::NONE))
+                // Panel-wide 12px inset so no content hugs the window edge.
+                .frame(
+                    Frame::new()
+                        .fill(SIDEBAR)
+                        .inner_margin(Margin::symmetric(12, 0))
+                        .stroke(Stroke::NONE),
+                )
                 .show(ui, |ui| {
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(14.0);
+                        ui.add_space(2.0);
                         ui.label(
                             RichText::new("ReadAlong")
                                 .color(Color32::WHITE)
@@ -872,7 +879,6 @@ impl eframe::App for ReadAlong {
                     });
                     ui.add_space(32.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(12.0);
                         ui.label(
                             RichText::new("Drop a PDF here, or paste its path below.")
                                 .color(MUTED)
@@ -917,14 +923,26 @@ impl eframe::App for ReadAlong {
                                     self.load();
                                 }
                                 open.on_hover_text(pdf.to_string_lossy());
-                                let clear = ui.add_sized(
-                                    Vec2::new(84.0, 26.0),
-                                    Button::new(
-                                        RichText::new("Delete audio").color(MUTED).size(11.0),
-                                    )
-                                    .corner_radius(CornerRadius::same(8))
-                                    .truncate(),
-                                );
+                                let clear = ui
+                                    .scope(|ui| {
+                                        let widgets = &mut ui.visuals_mut().widgets;
+                                        widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                        widgets.inactive.bg_stroke =
+                                            Stroke::new(1.0, CONTROL_STROKE);
+                                        widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+                                        widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+                                        ui.add_sized(
+                                            Vec2::new(84.0, 26.0),
+                                            Button::new(
+                                                RichText::new("Delete audio")
+                                                    .color(MUTED)
+                                                    .size(11.0),
+                                            )
+                                            .corner_radius(CornerRadius::same(6))
+                                            .truncate(),
+                                        )
+                                    })
+                                    .inner;
                                 if clear.clicked() {
                                     self.clear_cache(&pdf);
                                 }
@@ -946,7 +964,7 @@ impl eframe::App for ReadAlong {
                             if ui
                                 .add(
                                     Button::new("Load")
-                                        .corner_radius(CornerRadius::same(10))
+                                        .corner_radius(CornerRadius::same(8))
                                         .truncate(),
                                 )
                                 .clicked()
@@ -968,7 +986,8 @@ impl eframe::App for ReadAlong {
                     .show_separator_line(false)
                     .frame(Frame::NONE)
                     .show(ui, |ui| {
-                        ui.add_space(8.0);
+                        // The row fills the panel height and centers its
+                        // children; manual spacing would push them down.
                         ui.horizontal_centered(|ui| {
                             ui.add_space(8.0);
                             if !self.sidebar_open {
@@ -985,19 +1004,16 @@ impl eframe::App for ReadAlong {
                             } else {
                                 "No document".to_string()
                             };
-                            Frame::new()
-                                .fill(WIDGET_BG)
-                                .corner_radius(CornerRadius::same(18))
-                                .inner_margin(Margin::symmetric(12, 7))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title).color(Color32::WHITE).strong(),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
+                            // Plain strong title: a Frame here stretches to
+                            // fill the remaining docbar height.
+                            ui.label(
+                                RichText::new(title)
+                                    .color(Color32::WHITE)
+                                    .strong()
+                                    .size(13.0),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(12.0);
                                 if glyph_button(ui, Glyph::Close, MUTED)
                                     .on_hover_text("Close document")
                                     .clicked()
@@ -1006,7 +1022,6 @@ impl eframe::App for ReadAlong {
                                 }
                             });
                         });
-                        ui.add_space(8.0);
                     });
 
                 let mut position = self.position();
@@ -1036,12 +1051,34 @@ impl eframe::App for ReadAlong {
                 let mut seek = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if !has_document {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("Load a text-based PDF to begin.")
-                                    .color(MUTED)
-                                    .size(18.0),
-                            );
+                        // Constrain the width: inside a ScrollArea the frame
+                        // otherwise stretches its border to the full viewer.
+                        let chip_height = 96.0;
+                        ui.add_space(((ui.available_size().y - chip_height) * 0.5).max(0.0));
+                        ui.vertical_centered(|ui| {
+                            ui.allocate_ui(Vec2::new(280.0, 0.0), |ui| {
+                                Frame::new()
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, CONTROL_STROKE))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(28, 20))
+                                    .show(ui, |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("Drop a text PDF to begin")
+                                                    .color(TEXT_SOFT)
+                                                    .size(15.0)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new("or choose one from the library")
+                                                    .color(MUTED)
+                                                    .size(12.0),
+                                            );
+                                        });
+                                    });
+                            });
                         });
                         return;
                     }
@@ -1154,25 +1191,35 @@ impl eframe::App for ReadAlong {
                     .frame(
                         Frame::new()
                             .fill(CONTROL_BG)
-                            .corner_radius(CornerRadius::same(20))
+                            .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::symmetric(12, 8))
                             .stroke(Stroke::new(1.0, CONTROL_STROKE)),
                     )
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.add(round_button("Prev", 46.0, false)).clicked() {
-                                self.skip(-1);
-                            }
-                            let label = if self.playing { "Pause" } else { "Play" };
-                            if ui.add(round_button(label, 56.0, true)).clicked() {
-                                self.toggle();
-                            }
-                            if ui.add(round_button("Next", 46.0, false)).clicked() {
-                                self.skip(1);
-                            }
+                            ui.scope(|ui| {
+                                let widgets = &mut ui.visuals_mut().widgets;
+                                widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                widgets.inactive.bg_stroke = Stroke::new(1.0, CONTROL_STROKE);
+                                widgets.hovered.bg_fill = WIDGET_HOVER;
+                                widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+                                widgets.active.bg_fill = WIDGET_ACTIVE;
+                                widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+                                if ui.add(round_button("Prev", 46.0, false)).clicked() {
+                                    self.skip(-1);
+                                }
+                                let label = if self.playing { "Pause" } else { "Play" };
+                                if ui.add(round_button(label, 56.0, true)).clicked() {
+                                    self.toggle();
+                                }
+                                if ui.add(round_button("Next", 46.0, false)).clicked() {
+                                    self.skip(1);
+                                }
+                            });
                             ui.add_space(6.0);
                             ui.scope(|ui| {
-                                ui.visuals_mut().widgets.inactive.bg_fill = SLIDER_TRACK;
+                                // Darker rail so the neutral trailing fill reads as progress.
+                                ui.visuals_mut().widgets.inactive.bg_fill = WIDGET_BG;
                                 let slider = egui::Slider::new(&mut position, 0.0..=duration)
                                     .show_value(false)
                                     .trailing_fill(true);
@@ -1190,32 +1237,37 @@ impl eframe::App for ReadAlong {
                                 .size(12.0),
                             );
                             ui.add_space(4.0);
-                            for &rate in SPEEDS.iter() {
-                                let selected = (rate - self.speed).abs() < 0.01;
-                                let label = if rate == 1.0 {
-                                    "1x".to_string()
-                                } else {
-                                    format!("{rate}x")
-                                };
-                                let button = Button::new(
-                                    RichText::new(label).size(12.0).color(if selected {
-                                        Color32::WHITE
+                            ui.scope(|ui| {
+                                // Speed selector as text: accent marks the active
+                                // rate, hairline hover instead of resting pills.
+                                let widgets = &mut ui.visuals_mut().widgets;
+                                widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                widgets.inactive.bg_stroke = Stroke::NONE;
+                                widgets.hovered.bg_fill = WIDGET_HOVER;
+                                widgets.hovered.bg_stroke = Stroke::NONE;
+                                widgets.active.bg_fill = WIDGET_HOVER;
+                                widgets.active.bg_stroke = Stroke::NONE;
+                                for &rate in SPEEDS.iter() {
+                                    let selected = (rate - self.speed).abs() < 0.01;
+                                    let label = if rate == 1.0 {
+                                        "1x".to_string()
                                     } else {
-                                        TEXT_SOFT
-                                    }),
-                                )
-                                .min_size(Vec2::new(44.0, 30.0))
-                                .corner_radius(CornerRadius::same(15))
-                                .truncate();
-                                let button = if selected {
-                                    button.fill(ACCENT)
-                                } else {
-                                    button
-                                };
-                                if ui.add(button).clicked() {
-                                    self.set_speed(rate);
+                                        format!("{rate}x")
+                                    };
+                                    let text = if selected {
+                                        RichText::new(label).color(ACCENT).size(12.0).strong()
+                                    } else {
+                                        RichText::new(label).color(MUTED).size(12.0)
+                                    };
+                                    let button = Button::new(text)
+                                        .min_size(Vec2::new(34.0, 26.0))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .truncate();
+                                    if ui.add(button).clicked() {
+                                        self.set_speed(rate);
+                                    }
                                 }
-                            }
+                            });
                         });
                     });
             });
