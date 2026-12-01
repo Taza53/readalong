@@ -15,7 +15,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const CHUNK_SIZE: usize = 150;
-const FIRST_CHUNK: usize = 20;
 
 #[derive(Clone)]
 pub struct Book {
@@ -282,21 +281,18 @@ impl Tts {
         }
     }
 
-    fn synthesize_batch(
-        &mut self,
-        sentences: &[(String, Vec<i32>)],
-        mut emit: impl FnMut(usize, Vec<f32>),
-    ) -> Result<()> {
+    fn synthesize_batch(&mut self, sentences: &[(String, Vec<i32>)]) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Sherpa(_) => {
-                for (i, (text, phonemes)) in sentences.iter().enumerate() {
-                    emit(i, self.synthesize(text, phonemes.clone())?.0);
+                let mut out = Vec::with_capacity(sentences.len());
+                for (text, phonemes) in sentences {
+                    out.push(self.synthesize(text, phonemes.clone())?.0);
                 }
-                Ok(())
+                Ok(out)
             }
             Self::WebGpu(tts) => {
                 let phonemes: Vec<Vec<i32>> = sentences.iter().map(|(_, p)| p.clone()).collect();
-                tts.synthesize_batch(&phonemes, emit)
+                tts.synthesize_batch(&phonemes)
             }
         }
     }
@@ -405,82 +401,54 @@ fn synthesize_chunk(
     total: usize,
     base_duration: f32,
     phonemizer: &mut Phonemizer,
-    tts: &mut Option<Tts>,
+    mut tts: Option<&mut Tts>,
     aligner: &ForcedAligner,
     tts_time: &mut std::time::Duration,
     align_time: &mut std::time::Duration,
     emit: &mut impl FnMut(PrepareEvent),
 ) -> Result<Book> {
-    let sample_rate = tts.as_ref().map_or(24_000, Tts::sample_rate);
     let mut chunk = Book {
         sentences: Vec::new(),
         samples: Vec::new(),
-        sample_rate,
+        sample_rate: tts.as_deref().map_or(24_000, Tts::sample_rate),
         duration: 0.0,
         cached: false,
     };
 
-    // Synthesis runs on its own thread so forced alignment of sentence N overlaps
-    // with synthesis of sentence N+1.
-    let owned = tts.take();
-    let items: Vec<(String, Vec<i32>)> = if owned.is_some() {
-        sentences
+    let batch_started = std::time::Instant::now();
+    let batch = if let Some(tts) = tts.as_deref_mut() {
+        let items: Vec<(String, Vec<i32>)> = sentences
             .iter()
             .map(|(text, _)| (text.clone(), phonemizer.phonemes(text)))
-            .collect()
+            .collect();
+        Some(
+            tts.synthesize_batch(&items)
+                .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?,
+        )
     } else {
-        Vec::new()
+        None
     };
-    let (samples_tx, samples_rx) = std::sync::mpsc::channel::<Result<(usize, Vec<f32>)>>();
-    let batch_started = std::time::Instant::now();
-    let worker = owned.map(|mut tts| {
-        std::thread::spawn(move || {
-            let result = tts.synthesize_batch(&items, |i, samples| {
-                let _ = samples_tx.send(Ok((i, samples)));
-            });
-            if let Err(error) = result {
-                let _ = samples_tx.send(Err(error));
-            }
-            tts
-        })
-    });
+    if batch.is_some() {
+        *tts_time += batch_started.elapsed();
+    }
 
-    let mut failure = None;
     for (i, (text, start_byte)) in sentences.iter().enumerate() {
         let sentence_started = std::time::Instant::now();
-        let samples = if worker.is_some() {
-            match samples_rx.recv() {
-                Ok(Ok((_, samples))) => samples,
-                Ok(Err(error)) => {
-                    failure = Some(
-                        error.context(format!("Kokoro failed in chunk starting at {}", first_done)),
-                    );
-                    break;
-                }
-                Err(error) => {
-                    failure = Some(anyhow!(error).context("Kokoro synthesis thread stopped"));
-                    break;
-                }
-            }
+        let (samples, rate) = if let Some(batch) = &batch {
+            (
+                batch[i].clone(),
+                tts.as_deref().map_or(24_000, Tts::sample_rate),
+            )
         } else {
-            match synthesize_fastapi(text)
-                .with_context(|| format!("FastAPI failed on sentence {}", first_done + i))
-            {
-                Ok(samples) => {
-                    *tts_time += sentence_started.elapsed();
-                    samples
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
+            (
+                synthesize_fastapi(text)
+                    .with_context(|| format!("FastAPI failed on sentence {}", first_done + i))?,
+                24_000,
+            )
         };
-        let rate = if worker.is_some() {
-            sample_rate
-        } else {
-            24_000
-        };
+        if batch.is_none() {
+            *tts_time += sentence_started.elapsed();
+        }
         let align_started = std::time::Instant::now();
         let duration = samples.len() as f32 / rate as f32;
 
@@ -525,17 +493,6 @@ fn synthesize_chunk(
             total,
         });
     }
-    if let Some(worker) = worker {
-        *tts_time += batch_started.elapsed();
-        *tts = Some(
-            worker
-                .join()
-                .map_err(|_| anyhow!("Kokoro synthesis thread panicked"))?,
-        );
-    }
-    if let Some(error) = failure {
-        return Err(error);
-    }
     Ok(chunk)
 }
 
@@ -563,13 +520,7 @@ pub fn prepare(
     let mut saves = Vec::new();
     let mut done = 0;
 
-    let mut offset = 0;
-    while offset < total {
-        // A short first chunk gets audio on screen quickly; later chunks are large
-        // so long documents still get good cache reuse and throughput.
-        let size = if offset == 0 { FIRST_CHUNK } else { CHUNK_SIZE }.min(total - offset);
-        let chunk_sentences = &sentences[offset..offset + size];
-        offset += size;
+    for chunk_sentences in sentences.chunks(CHUNK_SIZE) {
         if let Some(chunk) = load_cached(pdf, chunk_sentences) {
             done += chunk.sentences.len();
             emit(PrepareEvent::Progress { done, total });
@@ -593,7 +544,7 @@ pub fn prepare(
             total,
             book.duration,
             &mut res.phonemizer,
-            &mut res.tts,
+            res.tts.as_mut(),
             &res.aligner,
             &mut tts_time,
             &mut align_time,
