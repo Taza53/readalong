@@ -322,11 +322,9 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let lexicon = fa.join("lexicon-readalong.txt");
     phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &overrides)?;
 
-    let tts_mode = std::env::var("READALONG_TTS").ok();
-    let use_webgpu = tts_mode.as_deref() == Some("webgpu");
     let tts = if fastapi_enabled() {
         None
-    } else if use_webgpu {
+    } else if crate::webgpu_tts::enabled() {
         let started = std::time::Instant::now();
         let tts = crate::webgpu_tts::Kokoro::load(&dir.join("kokoro-v1_0-onnx"))
             .context("Could not create Kokoro WebGPU TTS")?;

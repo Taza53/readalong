@@ -27,8 +27,8 @@ fn main() -> anyhow::Result<()> {
 
     let backend = match std::env::var("READALONG_TTS").ok().as_deref() {
         Some("cpu") => "cpu",
-        Some("webgpu") => "webgpu",
-        _ => "fastapi",
+        Some("fastapi") => "fastapi",
+        _ => "webgpu",
     };
     let started = Instant::now();
     let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_| {})?;

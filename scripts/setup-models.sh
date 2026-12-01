@@ -49,7 +49,7 @@ fetch_file() {
   cp "$path" "$dest"
 }
 
-# ONNX Runtime / WebGPU backend (READALONG_TTS=webgpu).
+# ONNX Runtime / WebGPU backend (the default).
 KOKORO_V1="$DATA_DIR/kokoro-v1_0-onnx"
 V1_URL=https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main
 fetch_file kokoro-v1_0-tokenizer.json "$V1_URL/tokenizer.json" \

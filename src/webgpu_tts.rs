@@ -18,8 +18,12 @@ const ENC_RESHAPE: &str = "/encoder/Reshape_output_0";
 const ENC_RESHAPE_1: &str = "/encoder/Reshape_1_output_0";
 const ENCODERS: usize = 4;
 
+/// WebGPU is the default backend; only `READALONG_TTS=fastapi` or `cpu` opt out.
 pub fn enabled() -> bool {
-    std::env::var("READALONG_TTS").ok().as_deref() == Some("webgpu")
+    matches!(
+        std::env::var("READALONG_TTS").ok().as_deref(),
+        None | Some("") | Some("webgpu")
+    )
 }
 
 /// Identifies the audio this backend produces, for the audio cache key.

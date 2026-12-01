@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Fixed-corpus TTS benchmark. Usage: scripts/bench.sh <cpu|fastapi|webgpu> [runs] [output.csv]
+# Fixed-corpus TTS benchmark. Usage: scripts/bench.sh <webgpu|fastapi|cpu> [runs] [output.csv]
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-backend=${1:-cpu}
+backend=${1:-webgpu}
 runs=${2:-3}
 out=${3:-bench-results.csv}
 
