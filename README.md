@@ -49,6 +49,23 @@ Audio is generated and cached in 150-sentence chunks, so playback can start afte
 the first chunk. If forced alignment fails for a sentence, its words get even
 timing across that sentence instead of stalling the document.
 
+## AppImage (self-contained)
+
+```sh
+scripts/build-appimage.sh          # → ReadAlong.AppImage, ~390 MB
+```
+
+Bundles the binary, the ONNX Runtime WebGPU/Dawn and sherpa-alignment libraries,
+the `espeak-ng` and `rubberband` CLIs with their library closures, and the trimmed
+model set the app actually loads (encoder/decoder ONNX, tokenizer, voice pack,
+lexicons, MFA aligner, pdfium). The unpatched model variants and the sherpa
+multi-lang ONNX are never loaded and stay out. Kokoro-FastAPI is not packaged;
+the WebGPU backend is the default and needs no service. On first launch the
+AppRun script links the bundled read-only models into
+`~/.local/share/readalong/models` and copies the MFA dir there, because the
+aligner lexicon is written next to it. Requires `scripts/setup-models.sh` to have
+run once on this machine (the models are copied from it, not downloaded).
+
 ## GPU speech with Kokoro-FastAPI (opt-in)
 
 ```sh

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>ReadAlong — open book</title>
+  <!-- flat pages, shallow V at the spine -->
+  <path fill="#5456f4" d="M5 17 C15 13 25 15 31 22 L31 54 C24 46 15 44 5 47 Z"/>
+  <path fill="#5456f4" d="M59 17 C49 13 39 15 33 22 L33 54 C40 46 49 44 59 47 Z"/>
+  <!-- darker fold -->
+  <path fill="#30308c" d="M31 22 L33 22 L33 54 L31 54 Z"/>
+  <!-- page text -->
+  <g fill="none" stroke="#e0e1ff" stroke-width="2" stroke-linecap="round">
+    <path d="M10 26 C16 24 22 26 27 30"/>
+    <path d="M10 34 C16 32 22 34 27 38"/>
+    <path d="M54 26 C48 24 42 26 37 30"/>
+    <path d="M54 34 C48 32 42 34 37 38"/>
+  </g>
+</svg>

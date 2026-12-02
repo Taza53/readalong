@@ -1275,8 +1275,16 @@ impl eframe::App for ReadAlong {
 }
 
 fn main() -> eframe::Result<()> {
+    // assets/readalong.svg is the source; this PNG is the raster winit needs.
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/readalong.png"))
+        .expect("invalid app icon");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 860.0])
+            // Wayland has no window-icon protocol: Plasma resolves the taskbar
+            // and title-bar icon by matching this id against readalong.desktop.
+            .with_app_id("readalong")
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
