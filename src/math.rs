@@ -275,13 +275,13 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             }
         }
 
-        if c.is_alphanumeric()
-            && (pending_bar || tokens.get(i + 1).is_some_and(|(n, _)| is_accent(*n)))
-        {
+        let accent = tokens.get(i + 1).filter(|(n, _)| is_accent(*n));
+        if c.is_alphanumeric() && (pending_bar || accent.is_some()) {
             out.push((c, b));
-            emit(&mut out, "bar", b);
-            let following = tokens.get(i + 1).is_some_and(|(n, _)| is_accent(*n));
-            i += if following { 2 } else { 1 };
+            // The rule is its own glyph, so "bar" highlights the bar above the
+            // letter instead of repeating the letter's box.
+            emit(&mut out, "bar", accent.map(|(_, ab)| *ab).unwrap_or(b));
+            i += if accent.is_some() { 2 } else { 1 };
             continue;
         }
 
@@ -515,6 +515,19 @@ mod tests {
             ]),
             "y bar sub i"
         );
+        // Each spoken word keeps the box of the glyph it names, so saying
+        // "bar" lights the rule and not the letter again.
+        let rule = box_at(531.2, 1.2);
+        let out = speak(&[('y', box_at(522.3, 7.1)), ('\u{E024}', rule), ('i', sub)]);
+        assert_eq!(
+            out.iter()
+                .skip_while(|(c, _)| *c != 'b')
+                .take(3)
+                .map(|(_, b)| b.bottom)
+                .collect::<Vec<_>>(),
+            [rule.bottom, rule.bottom, rule.bottom]
+        );
+        assert_eq!(out[0].1.bottom, 522.3);
         // A subscript on a Greek letter keeps working.
         assert_eq!(speak_boxes(&[('σ', base), ('i', sub)]), "sigma sub i");
     }

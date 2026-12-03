@@ -293,6 +293,12 @@ mod tests {
         let math = super::open(&pdfium, std::path::Path::new("pg57- mst374-handbook.pdf")).unwrap();
         assert!(math.text.contains("x sub i"), "{}", math.text);
         assert!(math.text.contains("y bar sub i"), "{}", math.text);
+        // Saying "bar" lights the rule over the letter, not the letter again.
+        let at = math.text.find("y bar sub i").unwrap();
+        let letter = math.chars.iter().find(|(a, _, _)| *a == at).unwrap().2;
+        let rule = math.chars.iter().find(|(a, _, _)| *a == at + 2).unwrap().2;
+        assert!(rule.bottom > letter.top, "rule {rule:?} letter {letter:?}");
+        assert!(rule.left >= letter.left && rule.right <= letter.right);
         // Words with short x-height letters on the same baseline stay words.
         assert!(math.text.contains("layer"), "{}", math.text);
         assert!(math.text.contains("Deep"), "{}", math.text);
