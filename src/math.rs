@@ -120,18 +120,68 @@ fn greek(c: char) -> Option<&'static str> {
     })
 }
 
-fn relation(c: char) -> Option<&'static str> {
-    Some(match c {
-        '=' => "equals",
-        '≠' => "is not equal to",
-        '≤' => "is less than or equal to",
-        '≥' => "is greater than or equal to",
-        '≈' => "is approximately equal to",
-        '∝' => "is proportional to",
-        '∈' => "is in",
-        '∉' => "is not in",
-        _ => return None,
-    })
+/// Every relation/operator glyph we know how to speak. Add rows here for more
+/// symbols; greek letters are handled separately as letter names.
+const SYMBOLS: &[(char, &str)] = &[
+    ('=', "is equal to"),
+    ('≠', "is not equal to"),
+    ('≃', "is approximately equal to"),
+    ('≈', "is approximately equal to"),
+    ('±', "plus or minus"),
+    ('∓', "minus or plus"),
+    ('<', "less than"),
+    ('⩽', "less than or equal to"),
+    ('≤', "less than or equal to"),
+    ('≲', "less than approximately"),
+    ('>', "greater than"),
+    ('⩾', "greater than or equal to"),
+    ('≥', "greater than or equal to"),
+    ('≳', "greater than approximately"),
+    ('⇒', "implies"),
+    ('⇔', "if and only if"),
+    ('∈', "belongs to"),
+    ('∉', "is not in"),
+    ('∝', "is proportional to"),
+];
+
+fn symbol(c: char) -> Option<&'static str> {
+    SYMBOLS
+        .iter()
+        .find(|(known, _)| *known == c)
+        .map(|(_, speech)| *speech)
+}
+
+fn negated(word: &str) -> Option<&'static str> {
+    match word {
+        "is equal to" => Some("is not equal to"),
+        "is approximately equal to" => Some("is not approximately equal to"),
+        _ => None,
+    }
+}
+
+/// `<` and `>` are spoken only next to a number or a single-letter variable;
+/// literal angle brackets in prose (and arrows like `->`) stay as they are.
+fn in_math(tokens: &[(char, CharBox)], i: usize) -> bool {
+    let isolated_var = |j: usize| {
+        let c = tokens[j].0;
+        if c.is_ascii_digit() {
+            return true;
+        }
+        if !c.is_alphabetic() || c.len_utf8() != 1 {
+            return false;
+        }
+        let before = j
+            .checked_sub(1)
+            .and_then(|k| tokens.get(k))
+            .is_none_or(|(p, _)| p.is_whitespace() || !p.is_alphanumeric());
+        let after = tokens
+            .get(j + 1)
+            .is_none_or(|(n, _)| n.is_whitespace() || !n.is_alphanumeric());
+        before && after
+    };
+    let prev = (0..i).rev().find(|&j| !tokens[j].0.is_whitespace());
+    let next = (i + 1..tokens.len()).find(|&j| !tokens[j].0.is_whitespace());
+    [prev, next].into_iter().flatten().any(isolated_var)
 }
 
 /// Rewrites one page's glyph stream. Only math glyphs are touched; prose is
@@ -139,8 +189,18 @@ fn relation(c: char) -> Option<&'static str> {
 pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
     let mut out = Vec::new();
     let mut i = 0;
+    let mut negate = false;
     while i < tokens.len() {
         let (c, b) = tokens[i];
+        let pending_negate = negate;
+        negate = false;
+
+        // Combining slash overlay: "̸=" (as well as precomposed "≠").
+        if c == '\u{338}' {
+            negate = true;
+            i += 1;
+            continue;
+        }
 
         // A matched pair of norm bars: ∥A∥₂ -> "the two norm of A".
         if c == '∥' {
@@ -190,9 +250,20 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             continue;
         }
 
-        if let Some(word) = relation(c) {
+        if let Some(word) = symbol(c) {
+            if (c == '<' || c == '>') && !in_math(tokens, i) {
+                out.push((c, b));
+                i += 1;
+                continue;
+            }
+            let following_slash = tokens.get(i + 1).is_some_and(|(n, _)| *n == '\u{338}');
+            let word = if pending_negate || following_slash {
+                negated(word).unwrap_or(word)
+            } else {
+                word
+            };
             emit(&mut out, word, b);
-            i += 1;
+            i += if following_slash { 2 } else { 1 };
             continue;
         }
 
@@ -267,7 +338,7 @@ mod tests {
             ('1', sub),
         ];
         let text: String = speak(&tokens).into_iter().map(|(c, _)| c).collect();
-        assert_eq!(text, "the two norm of A equals sigma sub one");
+        assert_eq!(text, "the two norm of A is equal to sigma sub one");
     }
 
     #[test]
@@ -290,5 +361,55 @@ mod tests {
             text,
             "sigma sub one + x squared is approximately equal to sum"
         );
+    }
+
+    fn speak_str(s: &str) -> String {
+        let b = box_at(10.0, 10.0);
+        speak(&s.chars().map(|c| (c, b)).collect::<Vec<_>>())
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    #[test]
+    fn every_symbol_in_the_table_is_spoken() {
+        // The glyphs supplied as examples, plus the existing relation entries.
+        let cases = [
+            ('=', "is equal to"),
+            ('≃', "is approximately equal to"),
+            ('±', "plus or minus"),
+            ('∓', "minus or plus"),
+            ('<', "less than"), // no adjacent number/variable -> literal
+            ('⩽', "less than or equal to"),
+            ('≲', "less than approximately"),
+            ('>', "greater than"),
+            ('⩾', "greater than or equal to"),
+            ('≳', "greater than approximately"),
+            ('⇒', "implies"),
+            ('⇔', "if and only if"),
+            ('∈', "belongs to"),
+        ];
+        for (glyph, speech) in cases {
+            let b = box_at(10.0, 10.0);
+            let tokens: Vec<(char, CharBox)> = ['a', ' ', glyph, ' ', 'b']
+                .into_iter()
+                .map(|c| (c, b))
+                .collect();
+            let text: String = speak(&tokens).into_iter().map(|(c, _)| c).collect();
+            assert_eq!(text, format!("a {speech} b"), "glyph {glyph}");
+        }
+        // With a numeric neighbour, < and > are spoken.
+        assert_eq!(speak_str("x < 5"), "x less than 5");
+        assert_eq!(speak_str("3 > y"), "3 greater than y");
+        // Arrows and angle brackets in prose stay literal.
+        assert_eq!(speak_str("use -> here"), "use -> here");
+        assert_eq!(speak_str("word < another"), "word < another");
+    }
+
+    #[test]
+    fn combining_slash_negates_the_base_symbol() {
+        assert_eq!(speak_str("a =\u{338} b"), "a is not equal to b");
+        assert_eq!(speak_str("a \u{338}= b"), "a is not equal to b");
+        assert_eq!(speak_str("a ≠ b"), "a is not equal to b");
     }
 }

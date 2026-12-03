@@ -226,4 +226,21 @@ mod tests {
         assert_eq!(expand_ligature('\u{FB03}'), "ffi");
         assert_eq!(expand_ligature('a'), "");
     }
+
+    #[test]
+    #[ignore = "manual: benchmark extraction cost on the 1-page PDF"]
+    fn bench_math_extraction() {
+        let pdfium = super::pdfium().unwrap();
+        let path = std::path::Path::new("pg57- mst374-handbook.pdf");
+        let n = 50;
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = super::open(&pdfium, path).unwrap();
+        }
+        eprintln!(
+            "math-aware extraction: {:?}/page ({} iterations)",
+            started.elapsed() / n,
+            n
+        );
+    }
 }
