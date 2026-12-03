@@ -190,15 +190,51 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut negate = false;
+    let mut bar_pending = false;
     while i < tokens.len() {
         let (c, b) = tokens[i];
         let pending_negate = negate;
+        let pending_bar = bar_pending;
         negate = false;
+        bar_pending = false;
 
         // Combining slash overlay: "̸=" (as well as precomposed "≠").
         if c == '\u{338}' {
             negate = true;
             i += 1;
+            continue;
+        }
+        // Combining macron / overline: "z̄" -> "z bar" where the PDF encodes
+        // it as text (some PDFs draw it as a graphic instead).
+        if matches!(c, '\u{304}' | '\u{305}' | '\u{AF}') {
+            bar_pending = true;
+            i += 1;
+            continue;
+        }
+        // A raised asterisk after a variable: "z∗" -> "z star".
+        if c == '∗' || (c == '*' && in_math(tokens, i)) {
+            let prev = (0..i).rev().find(|&j| !tokens[j].0.is_whitespace());
+            if let Some(j) = prev {
+                if tokens[j].0.is_alphanumeric() && (is_sup(tokens[j].1, b) || c == '∗') {
+                    emit(&mut out, "star", b);
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        if c.is_alphanumeric()
+            && (pending_bar
+                || tokens
+                    .get(i + 1)
+                    .is_some_and(|(n, _)| matches!(n, '\u{304}' | '\u{305}' | '\u{AF}')))
+        {
+            out.push((c, b));
+            emit(&mut out, "bar", b);
+            let following = tokens
+                .get(i + 1)
+                .is_some_and(|(n, _)| matches!(n, '\u{304}' | '\u{305}' | '\u{AF}'));
+            i += if following { 2 } else { 1 };
             continue;
         }
 
@@ -411,5 +447,16 @@ mod tests {
         assert_eq!(speak_str("a =\u{338} b"), "a is not equal to b");
         assert_eq!(speak_str("a \u{338}= b"), "a is not equal to b");
         assert_eq!(speak_str("a ≠ b"), "a is not equal to b");
+    }
+
+    #[test]
+    fn conjugates_are_spoken_as_bar_and_star() {
+        let normal = box_at(10.0, 10.0);
+        let raised = box_at(14.0, 4.0); // asterisk sits above the z
+        let tokens = [('z', normal), ('∗', raised)];
+        let text: String = speak(&tokens).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(text, "z star");
+        assert_eq!(speak_str("z\u{304}"), "z bar");
+        assert_eq!(speak_str("\u{304}z"), "z bar");
     }
 }
