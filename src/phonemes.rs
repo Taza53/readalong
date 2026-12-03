@@ -60,16 +60,24 @@ pub struct Phonemizer {
     espeak: bool,
 }
 
+/// The token can itself be a space (its line reads "  16"), so cut at the
+/// last space rather than the first whitespace run, or every word boundary
+/// would be dropped from the phoneme stream.
+fn token_chars(raw: &str) -> HashSet<char> {
+    raw.lines()
+        .filter_map(|line| {
+            line.rsplit_once(' ')
+                .and_then(|(token, _)| token.chars().next())
+        })
+        .collect()
+}
+
 impl Phonemizer {
     pub fn load(kokoro_dir: &Path, mfa_dir: &Path) -> Result<Self> {
         let kokoro = Lexicon::load(&kokoro_dir.join("lexicon-us-en.txt"))?;
         let mfa = Lexicon::load(&mfa_dir.join("lexicon.txt"))?;
         let raw = fs::read_to_string(kokoro_dir.join("tokens.txt"))?;
-        let tokens = raw
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .filter_map(|token| token.chars().next())
-            .collect();
+        let tokens = token_chars(&raw);
         let espeak = Command::new("espeak-ng")
             .arg("--version")
             .output()
@@ -584,6 +592,30 @@ fn append_group(n: u32, out: &mut Vec<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_chars_keeps_the_space_token() {
+        let tokens = token_chars("; 1\n. 4\nˈ 156\n  16\nɾ 125\n");
+        assert!(tokens.contains(&' ') && tokens.contains(&';') && tokens.contains(&'ˈ'));
+        assert!(!tokens.contains(&'1'));
+    }
+
+    #[test]
+    fn phonemes_separate_words_with_spaces() {
+        let mut p = Phonemizer::from_maps(
+            &[
+                ("an", &["ˈ", "æ", "n"]),
+                ("test", &["t", "ˈ", "ɛ", "s", "t"]),
+            ],
+            &[],
+        );
+        // Mirror tokens.txt lines, including the space token's "  16" line.
+        p.tokens = token_chars("ˈ 156\næ 95\nn 110\nt 116\nɛ 102\ns 115\n. 4\n  16\n");
+        assert_eq!(
+            p.phonemes("an test."),
+            "ˈæn tˈɛst.".chars().map(|c| c as i32).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn spells_oov_words_with_lexicon_words() {

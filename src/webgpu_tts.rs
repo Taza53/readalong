@@ -28,7 +28,7 @@ pub fn enabled() -> bool {
 
 /// Identifies the audio this backend produces, for the audio cache key.
 pub fn identity() -> String {
-    format!("webgpu-v1_0-a03c5b0c-lp6000x2:{VOICE}")
+    format!("webgpu-v1_0-a03c5b0c-ws-lp6000x2:{VOICE}")
 }
 
 fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {

@@ -605,7 +605,9 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     } else if crate::webgpu_tts::enabled() {
         crate::webgpu_tts::identity().hash(&mut hasher);
     } else {
-        "kokoro-multi-lang-v1_1".hash(&mut hasher);
+        // "-ws": the local lexicon stream now separates words with the
+        // space token, so older fused-phoneme caches must not be reused.
+        "kokoro-multi-lang-v1_1-ws".hash(&mut hasher);
     }
     "english-mfa-v3.1.0".hash(&mut hasher);
     for (text, start) in sentences {
