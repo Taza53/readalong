@@ -31,18 +31,95 @@ fn is_accent(c: char) -> bool {
     matches!(c, '\u{304}' | '\u{305}' | '\u{AF}' | '\u{E024}')
 }
 
-/// Start of the alnum run a glyph belongs to, skipping accent overlays.
-fn run_start(tokens: &[(char, CharBox)], i: usize) -> usize {
-    let mut s = i;
-    while s > 0 {
-        let p = tokens[s - 1].0;
-        if p.is_alphanumeric() || is_accent(p) {
-            s -= 1;
-        } else {
+/// The glyph a raised digit is an exponent of. This font writes a zero-width
+/// space glyph between `a` and the `2` of `a²`, so the glyph stream is not
+/// adjacent; the boxes touching (gap 0.0pt measured) is what proves they are
+/// one symbol rather than "step 2".
+fn sup_base(tokens: &[(char, CharBox)], i: usize) -> Option<usize> {
+    if !tokens[i].0.is_ascii_digit() {
+        return None;
+    }
+    let mut k = i;
+    while let Some(j) = tokens[..k].iter().rposition(|(c, _)| !c.is_whitespace()) {
+        if !tokens[j].0.is_alphanumeric()
+            // Touching, not merely to the right: a line-start digit sits far
+            // from the glyph on the previous line, and a word space is wide.
+            || (tokens[k].1.left - tokens[j].1.right).abs() > 0.6
+        {
             break;
         }
+        k = j;
     }
-    s
+    (k < i && tokens[k].0.is_alphanumeric()).then_some(k)
+}
+
+/// How a raised digit is read: 2 and 3 have their own words, the rest need the
+/// phrase, so 10^7 is "ten to the power of seven" and not "ten seven".
+fn power(d: &str) -> String {
+    if matches!(d, "squared" | "cubed") {
+        d.to_string()
+    } else {
+        format!("to the power of {d}")
+    }
+}
+
+/// True when `cur` starts where `prev` ends. Math is set glyph by glyph with no
+/// spacing, so an index always touches its base; prose, table columns and
+/// fraction numerators are set apart, which is what keeps them out.
+fn attached(prev: CharBox, cur: CharBox) -> bool {
+    (cur.left - prev.right).abs() <= 1.0
+}
+
+/// The glyph `i`'s index hangs off. Index glyphs share a size and baseline, so
+/// the walk skips them and stops at the first bigger glyph. Matrix entries are
+/// set apart by positioning alone (`a11a12` has no space glyph), so this finds
+/// each entry's own base instead of the row's first letter.
+fn index_base(tokens: &[(char, CharBox)], i: usize) -> Option<usize> {
+    let b = tokens[i].1;
+    let mut k = i;
+    let mut right = i;
+    while k > 0 {
+        let (c, pb) = tokens[k - 1];
+        if is_accent(c) || c == '_' || c.is_whitespace() {
+            k -= 1;
+            continue;
+        }
+        // An exponent printed above the index (`x²₁` for x₁²) shares the
+        // index's slot instead of sitting beside it, so it is passed through
+        // without the attachment check. The speech keeps the printed order and
+        // says "x squared sub one".
+        if center(pb) > center(b) + 0.8 && height(pb) < height(b) * 1.05 {
+            k -= 1;
+            continue;
+        }
+        if !attached(pb, tokens[right].1) {
+            return None;
+        }
+        if !c.is_alphanumeric() {
+            return None;
+        }
+        if is_letter_sub(pb, b) {
+            return Some(k - 1);
+        }
+        if height(pb) < height(b) * 1.05 && (center(pb) - center(b)).abs() <= 0.5 {
+            right = k - 1;
+            k -= 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// True when `i` begins an index rather than continuing one.
+fn index_fresh(tokens: &[(char, CharBox)], i: usize) -> bool {
+    let b = tokens[i].1;
+    match tokens[..i].iter().rev().find(|(c, _)| !is_accent(*c)) {
+        Some((c, pb)) => {
+            !c.is_alphanumeric() || is_letter_sub(*pb, b) || center(*pb) > center(b) + 0.8
+        }
+        None => true,
+    }
 }
 
 /// A letter drawn small and low against the glyph before it. Text fonts set
@@ -55,32 +132,35 @@ fn is_letter_sub(base: CharBox, cur: CharBox) -> bool {
         && center(cur) < center(base)
 }
 
-/// True when every glyph after `s` in its run is subscript-sized. Prose words
-/// contain at least one full-height or on-baseline glyph, which is what keeps
-/// them out: "first" has the `fi` ligature's own box right after `f`.
-fn sub_run(tokens: &[(char, CharBox)], s: usize) -> bool {
-    let base = tokens[s].1;
-    let mut k = s + 1;
-    while let Some((c, b)) = tokens.get(k) {
-        if is_accent(*c) {
-            k += 1;
-        } else if !c.is_alphanumeric() {
-            break;
-        } else if !is_letter_sub(base, *b) {
-            return false;
-        } else {
-            k += 1;
-        }
-    }
-    k > s + 1
+/// The rewritten glyph stream. `spoke` records that the last entry came from a
+/// spoken word, so a full-size glyph drawn right after an index ("a2x") starts
+/// a new word instead of running into it as "twox".
+#[derive(Default)]
+struct Spoken {
+    chars: Vec<(char, CharBox)>,
+    spoke: bool,
 }
 
-fn emit(out: &mut Vec<(char, CharBox)>, word: &str, b: CharBox) {
-    if !out.is_empty() && !word.is_empty() && out.last().is_some_and(|(c, _)| !c.is_whitespace()) {
-        out.push((' ', b));
+impl Spoken {
+    fn push(&mut self, c: char, b: CharBox) {
+        if self.spoke && !c.is_whitespace() {
+            self.chars.push((' ', b));
+        }
+        self.chars.push((c, b));
+        self.spoke = false;
     }
-    for c in word.chars() {
-        out.push((c, b));
+
+    fn emit(&mut self, word: &str, b: CharBox) {
+        if !self.chars.is_empty()
+            && !word.is_empty()
+            && !self.chars.last().is_some_and(|(c, _)| c.is_whitespace())
+        {
+            self.chars.push((' ', b));
+        }
+        for c in word.chars() {
+            self.chars.push((c, b));
+        }
+        self.spoke = word.chars().last().is_some_and(|c| !c.is_whitespace());
     }
 }
 
@@ -239,7 +319,7 @@ fn in_math(tokens: &[(char, CharBox)], i: usize) -> bool {
 /// Rewrites one page's glyph stream. Only math glyphs are touched; prose is
 /// passed through unchanged.
 pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
-    let mut out = Vec::new();
+    let mut out = Spoken::default();
     let mut i = 0;
     let mut negate = false;
     let mut bar_pending = false;
@@ -268,7 +348,7 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             let prev = (0..i).rev().find(|&j| !tokens[j].0.is_whitespace());
             if let Some(j) = prev {
                 if tokens[j].0.is_alphanumeric() && (is_sup(tokens[j].1, b) || c == '∗') {
-                    emit(&mut out, "star", b);
+                    out.emit("star", b);
                     i += 1;
                     continue;
                 }
@@ -277,10 +357,10 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
 
         let accent = tokens.get(i + 1).filter(|(n, _)| is_accent(*n));
         if c.is_alphanumeric() && (pending_bar || accent.is_some()) {
-            out.push((c, b));
+            out.push(c, b);
             // The rule is its own glyph, so "bar" highlights the bar above the
             // letter instead of repeating the letter's box.
-            emit(&mut out, "bar", accent.map(|(_, ab)| *ab).unwrap_or(b));
+            out.emit("bar", accent.map(|(_, ab)| *ab).unwrap_or(b));
             i += if accent.is_some() { 2 } else { 1 };
             continue;
         }
@@ -290,9 +370,9 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             let closing = (i + 1..tokens.len())
                 .find(|&j| tokens[j].0 == '|' && (center(tokens[j].1) - center(b)).abs() < 2.0);
             if let Some(j) = closing {
-                emit(&mut out, "the modulus of ", b);
+                out.emit("the modulus of ", b);
                 for (ic, ib) in speak(&tokens[i + 1..j]) {
-                    out.push((ic, ib));
+                    out.push(ic, ib);
                 }
                 i = j + 1;
                 continue;
@@ -300,7 +380,7 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
         }
         // Radical sign: √a² + b² -> "the square root of a squared plus b squared".
         if c == '√' {
-            emit(&mut out, "the square root of ", b);
+            out.emit("the square root of ", b);
             i += 1;
             continue;
         }
@@ -310,31 +390,31 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             let closing = (i + 1..tokens.len())
                 .find(|&j| tokens[j].0 == '∥' && (center(tokens[j].1) - center(b)).abs() < 2.0);
             if let Some(j) = closing {
-                emit(&mut out, "the", b);
+                out.emit("the", b);
                 let mut k = j + 1;
                 if let Some(next) = tokens.get(k) {
                     if next.0.is_ascii_digit() && is_sub(b, next.1) {
-                        emit(&mut out, digit(next.0).unwrap_or(""), b);
+                        out.emit(digit(next.0).unwrap_or(""), b);
                         k += 1;
                     } else if let Some(d) = sub_digit(next.0) {
-                        emit(&mut out, d, b);
+                        out.emit(d, b);
                         k += 1;
                     }
                 }
-                emit(&mut out, "norm of ", b);
+                out.emit("norm of ", b);
                 for (ic, ib) in speak(&tokens[i + 1..j]) {
-                    out.push((ic, ib));
+                    out.push(ic, ib);
                 }
                 i = k;
                 continue;
             }
-            emit(&mut out, "norm", b);
+            out.emit("norm", b);
             i += 1;
             continue;
         }
 
         if let Some(word) = greek(c) {
-            emit(&mut out, word, b);
+            out.emit(word, b);
             // A following drawn-low digit is a subscript: σ₁ -> "sigma sub one".
             if let Some(next) = tokens.get(i + 1) {
                 let sub = if next.0.is_ascii_digit() {
@@ -343,8 +423,8 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
                     sub_digit(next.0)
                 };
                 if let Some(d) = sub {
-                    emit(&mut out, "sub", b);
-                    emit(&mut out, d, b);
+                    out.emit("sub", b);
+                    out.emit(d, b);
                     i += 2;
                     continue;
                 }
@@ -355,7 +435,7 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
 
         if let Some(word) = symbol(c) {
             if (c == '<' || c == '>') && !in_math(tokens, i) {
-                out.push((c, b));
+                out.push(c, b);
                 i += 1;
                 continue;
             }
@@ -365,68 +445,80 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             } else {
                 word
             };
-            emit(&mut out, word, b);
+            out.emit(word, b);
             i += if following_slash { 2 } else { 1 };
             continue;
         }
 
         if c.is_whitespace() {
-            if !out.is_empty() && out.last().is_some_and(|(c, _)| !c.is_whitespace()) {
-                out.push((c, b));
+            if !out.chars.is_empty() && out.chars.last().is_some_and(|(c, _)| !c.is_whitespace()) {
+                out.push(c, b);
             }
             i += 1;
             continue;
         }
 
         if let Some(d) = sub_digit(c) {
-            emit(&mut out, "sub", b);
-            emit(&mut out, d, b);
+            out.emit("sub", b);
+            out.emit(d, b);
             i += 1;
             continue;
         }
         if let Some(d) = sup_digit(c) {
-            emit(&mut out, d, b);
+            out.emit(&power(d), b);
             i += 1;
             continue;
         }
-        // A drawn-high digit after a letter is an exponent: x² -> "x squared".
-        if c.is_ascii_digit()
-            && i > 0
-            && tokens[i - 1].0.is_alphanumeric()
-            && is_sup(tokens[i - 1].1, b)
-        {
-            let word = match c {
-                '2' => "squared",
-                '3' => "cubed",
-                _ => digit(c).unwrap_or(""),
-            };
-            emit(&mut out, word, b);
-            i += 1;
-            continue;
-        }
-        // A letter drawn small after a variable: x_i -> "x sub i", x_ij ->
-        // "x sub i j". Only the first glyph of the subscript says "sub".
-        if c.is_alphabetic() {
-            let s = run_start(tokens, i);
-            if s < i
-                && tokens[s].0.is_alphabetic()
-                && sub_run(tokens, s)
-                && is_letter_sub(tokens[s].1, b)
-            {
-                if (s + 1..i).all(|k| !tokens[k].0.is_alphanumeric()) {
-                    emit(&mut out, "sub", b);
-                }
-                let mut buf = [0u8; 4];
-                emit(&mut out, c.encode_utf8(&mut buf), b);
+        // A digit drawn high and touching a variable is an exponent: a2 -> "a
+        // squared", 10^7 -> "ten to the power of seven". Only the first digit
+        // of a multi-digit exponent says the phrase.
+        if let Some(s) = sup_base(tokens, i) {
+            if is_sup(tokens[s].1, b) {
+                // Only another raised digit continues the exponent: this font
+                // also puts a zero-height space glyph in between, whose box
+                // sits high enough to look superscript.
+                let first = !(s + 1..i)
+                    .any(|k| tokens[k].0.is_ascii_digit() && is_sup(tokens[s].1, tokens[k].1));
+                let word = if first {
+                    match c {
+                        '2' => "squared".to_string(),
+                        '3' => "cubed".to_string(),
+                        _ => power(digit(c).unwrap_or("")),
+                    }
+                } else {
+                    digit(c).unwrap_or("").to_string()
+                };
+                out.emit(&word, b);
                 i += 1;
                 continue;
             }
         }
+        // A glyph drawn small and low on a variable is an index: x_i -> "x sub
+        // i", a2 -> "a sub two", and a matrix row a11a12 -> "a sub one one a
+        // sub one two".
+        if c.is_alphanumeric() {
+            if let Some(s) = index_base(tokens, i) {
+                if tokens[s].0.is_alphabetic() {
+                    if index_fresh(tokens, i) {
+                        out.emit("sub", b);
+                    }
+                    match digit(c) {
+                        Some(d) => out.emit(d, b),
+                        None => {
+                            let mut buf = [0u8; 4];
+                            out.emit(c.encode_utf8(&mut buf), b);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+        }
 
-        out.push((c, b));
+        out.push(c, b);
         i += 1;
     }
-    out
+    out.chars
 }
 
 #[cfg(test)]
@@ -439,6 +531,28 @@ mod tests {
             left: 0.0,
             bottom: y,
             right: 1.0,
+            top: y + h,
+        }
+    }
+
+    /// A box that advances sideways, for rules that read how far apart two
+    /// glyphs are drawn.
+    fn box_at_x(left: f32, y: f32, h: f32) -> CharBox {
+        CharBox {
+            page: 0,
+            left,
+            bottom: y,
+            right: left + 6.9,
+            top: y + h,
+        }
+    }
+
+    fn box_at_span(left: f32, right: f32, y: f32, h: f32) -> CharBox {
+        CharBox {
+            page: 0,
+            left,
+            bottom: y,
+            right,
             top: y + h,
         }
     }
@@ -530,6 +644,30 @@ mod tests {
         assert_eq!(out[0].1.bottom, 522.3);
         // A subscript on a Greek letter keeps working.
         assert_eq!(speak_boxes(&[('σ', base), ('i', sub)]), "sigma sub i");
+        // A subscript drawn as a small digit, measured on mst374-handbook.pdf
+        // page 8: "a2x2" means a₂x², so the digit is an index, not "a two".
+        assert_eq!(
+            speak_boxes(&[
+                ('a', box_at_x(294.6, 561.4, 10.9)),
+                ('2', box_at_x(301.5, 560.5, 8.0)),
+                ('x', box_at_x(306.5, 561.4, 10.9)),
+            ]),
+            "a sub two x"
+        );
+        // Matrix entries are set apart by positioning only: measured on
+        // mst374-handbook.pdf page 21, `a11a12` has no space glyph, and the
+        // row read as "a sub one one a two two".
+        assert_eq!(
+            speak_boxes(&[
+                ('a', box_at_span(240.5, 246.3, 308.4, 10.9)),
+                ('1', box_at_span(246.3, 250.5, 307.5, 8.0)),
+                ('1', box_at_span(250.5, 254.8, 307.5, 8.0)),
+                ('a', box_at_span(265.2, 271.0, 308.4, 10.9)),
+                ('1', box_at_span(271.0, 275.2, 307.5, 8.0)),
+                ('2', box_at_span(275.2, 279.5, 307.5, 8.0)),
+            ]),
+            "a sub one one a sub one two"
+        );
     }
 
     #[test]
@@ -612,33 +750,105 @@ mod tests {
     }
 
     #[test]
+    fn raised_digits_are_exponents_even_through_a_space() {
+        // Measured on pg5-7handbook.pdf page 2: a² is drawn as `a` 6.9pt tall
+        // and a 5.3pt `2` raised 6.6pt, touching it, with a zero-width space
+        // glyph in between. It was read as "a two".
+        let a = box_at_x(191.7, 433.0, 6.9);
+        let sq = box_at_x(198.6, 439.6, 5.3);
+        assert_eq!(speak_boxes(&[('a', a), (' ', a), ('2', sq)]), "a squared");
+        assert_eq!(speak_boxes(&[('a', a), ('2', sq)]), "a squared");
+        // ℝ² in the notation table is the same drawing.
+        let r = box_at_x(259.4, 106.8, 7.9);
+        let sq2 = box_at_x(266.3, 110.8, 5.5);
+        assert_eq!(speak_boxes(&[('R', r), (' ', r), ('2', sq2)]), "R squared");
+        // A list number on the baseline is still a number.
+        let text = box_at_x(291.0, 291.0, 10.9);
+        assert_eq!(speak_boxes(&[('p', text), (' ', text), ('2', text)]), "p 2");
+        // Other exponents need the phrase: 10^7 is not "ten seven".
+        let ten = [
+            ('1', box_at_x(0.0, 433.0, 10.9)),
+            ('0', box_at_x(6.9, 433.0, 10.9)),
+            ('7', box_at_x(13.8, 439.6, 5.3)),
+        ];
+        assert_eq!(speak_boxes(&ten), "10 to the power of seven");
+        // A second raised digit continues the exponent, so it stays a number.
+        // Superscript digits are ~3pt wide, measured on pg57- mst374-handbook.pdf.
+        let eleven = [
+            ('1', box_at_span(0.0, 6.9, 433.0, 10.9)),
+            ('1', box_at_span(6.9, 10.0, 439.6, 5.3)),
+            ('0', box_at_span(10.0, 13.1, 439.6, 5.3)),
+        ];
+        assert_eq!(speak_boxes(&eleven), "1 to the power of one zero");
+    }
+
+    #[test]
     fn modulus_and_radical_are_spoken() {
         // Boxes mirror the glyphs in the handbook: bars are tall, the radical
-        // is tall, and the exponent digits sit raised above a and b.
-        let letter = box_at(271.8, 6.9);
-        let bar = box_at(263.4, 18.6);
-        let radical = box_at(272.4, 18.6);
-        let exponent = box_at(277.0, 5.3);
+        // is tall, and the exponent digits sit raised and touching a and b.
         let space = box_at(273.9, 0.0);
         let tokens = [
-            ('|', bar),
-            ('z', letter),
-            ('|', bar),
+            ('|', box_at_x(10.0, 263.4, 18.6)),
+            ('z', box_at_x(17.0, 271.8, 6.9)),
+            ('|', box_at_x(24.0, 263.4, 18.6)),
             (' ', space),
-            ('=', letter),
-            ('√', radical),
-            ('a', letter),
-            ('2', exponent),
+            ('=', box_at_x(31.0, 271.8, 6.9)),
+            ('√', box_at_x(45.0, 272.4, 18.6)),
+            ('a', box_at_x(63.0, 271.8, 6.9)),
+            ('2', box_at_x(69.9, 277.0, 5.3)),
             (' ', space),
-            ('+', letter),
+            ('+', box_at_x(77.0, 271.8, 6.9)),
             (' ', space),
-            ('b', letter),
-            ('2', exponent),
+            ('b', box_at_x(90.0, 271.8, 6.9)),
+            ('2', box_at_x(96.9, 277.0, 5.3)),
         ];
         let text: String = speak(&tokens).into_iter().map(|(c, _)| c).collect();
         assert_eq!(
             text,
             "the modulus of z is equal to the square root of a squared plus b squared"
+        );
+    }
+
+    #[test]
+    fn an_index_must_touch_its_base_and_a_stacked_line_is_not_one() {
+        // x²₁: the exponent is printed above the index, in the index's slot,
+        // so it is passed through and the speech keeps the printed order.
+        assert_eq!(
+            speak_boxes(&[
+                ('x', box_at_span(234.1, 240.3, 409.7, 10.9)),
+                (' ', box_at_span(240.3, 240.3, 412.4, 0.0)),
+                ('2', box_at_span(240.3, 244.5, 414.2, 8.0)),
+                (' ', box_at_span(244.5, 244.5, 416.2, 0.0)),
+                ('1', box_at_span(240.3, 244.5, 407.3, 8.0)),
+            ]),
+            "x squared sub one"
+        );
+        // A fraction's denominator (measured on pg5-7handbook.pdf page 1):
+        // `c` is drawn under the numerator's `d`, same size, set apart sideways.
+        assert_eq!(
+            speak_boxes(&[
+                ('b', box_at_span(258.4, 264.6, 430.0, 10.9)),
+                ('d', box_at_span(264.6, 270.8, 430.0, 10.9)),
+                (' ', box_at_span(270.8, 270.8, 432.8, 0.0)),
+                ('c', box_at_span(250.0, 256.2, 410.0, 10.9)),
+                (' ', box_at_span(256.2, 256.2, 412.8, 0.0)),
+                ('2', box_at_span(256.2, 260.4, 414.5, 8.0)),
+            ]),
+            "bd c squared"
+        );
+        // Letters of a spaced heading are set apart, so "R e a l" is not
+        // "R e a sub l".
+        assert_eq!(
+            speak_boxes(&[
+                ('R', box_at_span(236.7, 242.9, 584.5, 9.7)),
+                (' ', box_at_span(242.9, 246.2, 587.3, 0.0)),
+                ('e', box_at_span(246.2, 251.0, 584.5, 9.7)),
+                (' ', box_at_span(251.0, 254.3, 587.3, 0.0)),
+                ('a', box_at_span(254.3, 259.7, 584.5, 9.7)),
+                (' ', box_at_span(259.7, 263.0, 587.3, 0.0)),
+                ('l', box_at_span(263.0, 266.1, 584.5, 9.7)),
+            ]),
+            "R e a l"
         );
     }
 }
