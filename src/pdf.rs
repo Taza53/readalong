@@ -56,6 +56,21 @@ pub fn pdfium() -> Result<Pdfium> {
     }
 }
 
+/// Some PDFs map ligature glyphs to private-use codepoints (this font uses
+/// U+E001/U+E002 for "fi"). Without expansion they break words in two, and
+/// the reader says "arti cial" instead of "artificial".
+fn expand_ligature(c: char) -> &'static str {
+    match c {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' | '\u{F100}' | '\u{E001}' | '\u{E002}' => "fi",
+        '\u{FB02}' | '\u{F101}' => "fl",
+        '\u{FB03}' | '\u{F102}' => "ffi",
+        '\u{FB04}' | '\u{F103}' => "ffl",
+        '\u{FB05}' | '\u{FB06}' => "st",
+        _ => "",
+    }
+}
+
 pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
     let doc = pdfium
         .load_pdf_from_file(path, None)
@@ -87,20 +102,24 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
                     }
                     continue;
                 }
-                let start = text.len();
-                text.push(c);
                 let bounds = ch.loose_bounds()?;
-                chars.push((
-                    start,
-                    text.len(),
-                    CharBox {
-                        page: page_index,
-                        left: bounds.left().value,
-                        bottom: bounds.bottom().value,
-                        right: bounds.right().value,
-                        top: bounds.top().value,
-                    },
-                ));
+                let box_ = CharBox {
+                    page: page_index,
+                    left: bounds.left().value,
+                    bottom: bounds.bottom().value,
+                    right: bounds.right().value,
+                    top: bounds.top().value,
+                };
+                let mut buf = [0u8; 4];
+                let expanded = match expand_ligature(c) {
+                    "" => c.encode_utf8(&mut buf),
+                    s => s,
+                };
+                for out in expanded.chars() {
+                    let start = text.len();
+                    text.push(out);
+                    chars.push((start, text.len(), box_));
+                }
             }
         }
         if !text.is_empty() && !text.ends_with(' ') {
@@ -186,4 +205,18 @@ pub fn screen_box(page: &PageLayout, b: CharBox, rect: egui::Rect) -> egui::Rect
     let y0 = rect.top() + (1.0 - max_y / h) * rect.height();
     let y1 = rect.top() + (1.0 - min_y / h) * rect.height();
     egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_ligature;
+
+    #[test]
+    fn private_use_ligatures_expand_to_letters() {
+        assert_eq!(expand_ligature('\u{E001}'), "fi");
+        assert_eq!(expand_ligature('\u{E002}'), "fi");
+        assert_eq!(expand_ligature('\u{FB01}'), "fi");
+        assert_eq!(expand_ligature('\u{FB03}'), "ffi");
+        assert_eq!(expand_ligature('a'), "");
+    }
 }
