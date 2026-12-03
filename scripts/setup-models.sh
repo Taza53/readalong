@@ -64,6 +64,12 @@ fetch_file kokoro-v1_0-model.onnx "$V1_URL/onnx/model.onnx" \
 fetch_file kokoro-v1_0-af_heart.bin "$V1_URL/voices/af_heart.bin" \
   d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b \
   "$KOKORO_V1/voices/af_heart.bin"
+# Kokoro's own en-US lexicon: it uses the scheme this model was trained on
+# (ɚ, ː, diphthongs as pairs), unlike the multi-lang one below.
+fetch_file lexicon-en-us.txt \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt \
+  8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a \
+  "$DATA_DIR/lexicon-en-us.txt"
 SPLIT_URL=https://huggingface.co/safwan-o/Kokoro-82M-split-ONNX/resolve/main
 fetch_file kokoro-webgpu-enc.onnx "$SPLIT_URL/enc.onnx" \
   c7d12d0ac666d809ffa49162023b822854a43185195a9f5e82c1d4ac605db680 \

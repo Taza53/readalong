@@ -19,15 +19,25 @@ impl Lexicon {
             .with_context(|| format!("Could not read lexicon {}", path.display()))?;
         let mut out = Self::default();
         for line in raw.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(word) = parts.next() else { continue };
-            if word.starts_with('#') || word.contains("||") {
+            if line.starts_with('#') {
                 continue;
             }
-            let phones: Vec<String> = parts
-                .take_while(|p| !p.contains("||"))
-                .map(str::to_owned)
-                .collect();
+            // Kokoro's own en-US lexicon separates word and phones with "||",
+            // the multi-lang one uses a plain space.
+            let (word, rest) = match line.split_once("||") {
+                Some(found) => found,
+                None => match line.split_once(char::is_whitespace) {
+                    Some(found) => found,
+                    None => continue,
+                },
+            };
+            // Phrase entries ("a lot") are skipped: asking for one word and
+            // getting the next one as its phones mispronounces it.
+            let word = word.trim();
+            if word.is_empty() || word.contains(char::is_whitespace) {
+                continue;
+            }
+            let phones: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
             if phones.is_empty() {
                 continue;
             }
@@ -52,12 +62,40 @@ struct Pronunciation {
     mfa: Vec<String>,
 }
 
+/// Which Kokoro model the phoneme stream is built for. The v1.0 ONNX model was
+/// trained on espeak-ng IPA and Kokoro's own en-US lexicon (`ɚ`, `ː`, `aʊ` as
+/// two phones); the multi-lang model uses its own scheme (`əɹ`, no length
+/// marks, `W` for aʊ). Feeding one scheme to the other model mispronounces
+/// every rhotic schwa, long vowel and diphthong.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    KokoroV1_0,
+    MultiLang,
+}
+
 pub struct Phonemizer {
     kokoro: Lexicon,
     mfa: Lexicon,
     tokens: HashSet<char>,
     cache: HashMap<String, Pronunciation>,
     espeak: bool,
+    scheme: Scheme,
+}
+
+/// The v1.0 model's vocabulary lives in its Hugging Face tokenizer.json rather
+/// than a tokens.txt file.
+fn v1_0_vocab(path: &Path) -> Result<HashSet<char>> {
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("Could not read {}", path.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("Could not parse {}", path.display()))?;
+    let vocab = json["model"]["vocab"]
+        .as_object()
+        .context("tokenizer.json has no model.vocab")?;
+    Ok(vocab
+        .keys()
+        .filter_map(|token| token.chars().next())
+        .collect())
 }
 
 /// The token can itself be a space (its line reads "  16"), so cut at the
@@ -73,11 +111,22 @@ fn token_chars(raw: &str) -> HashSet<char> {
 }
 
 impl Phonemizer {
-    pub fn load(kokoro_dir: &Path, mfa_dir: &Path) -> Result<Self> {
-        let kokoro = Lexicon::load(&kokoro_dir.join("lexicon-us-en.txt"))?;
+    pub fn load(data_dir: &Path, mfa_dir: &Path, scheme: Scheme) -> Result<Self> {
+        let (lexicon, tokens) = match scheme {
+            Scheme::KokoroV1_0 => (
+                data_dir.join("lexicon-en-us.txt"),
+                v1_0_vocab(&data_dir.join("kokoro-v1_0-onnx/tokenizer.json"))?,
+            ),
+            Scheme::MultiLang => {
+                let kokoro = data_dir.join("kokoro-multi-lang-v1_1");
+                let raw = fs::read_to_string(kokoro.join("tokens.txt")).with_context(|| {
+                    format!("Could not read {}", kokoro.join("tokens.txt").display())
+                })?;
+                (kokoro.join("lexicon-us-en.txt"), token_chars(&raw))
+            }
+        };
+        let kokoro = Lexicon::load(&lexicon)?;
         let mfa = Lexicon::load(&mfa_dir.join("lexicon.txt"))?;
-        let raw = fs::read_to_string(kokoro_dir.join("tokens.txt"))?;
-        let tokens = token_chars(&raw);
         let espeak = Command::new("espeak-ng")
             .arg("--version")
             .output()
@@ -88,6 +137,7 @@ impl Phonemizer {
             tokens,
             cache: HashMap::new(),
             espeak,
+            scheme,
         })
     }
 
@@ -108,6 +158,7 @@ impl Phonemizer {
             tokens: HashSet::new(),
             cache: HashMap::new(),
             espeak: false,
+            scheme: Scheme::MultiLang,
         }
     }
 
@@ -200,7 +251,7 @@ impl Phonemizer {
         }
         let ipa = String::from_utf8_lossy(&output.stdout);
         let out = Pronunciation {
-            kokoro: kokoro_ipa_phones(&ipa, &self.tokens),
+            kokoro: kokoro_ipa_phones(&ipa, &self.tokens, self.scheme),
             mfa: mfa_ipa_phones(&ipa, &self.mfa.phones),
         };
         if out.kokoro.is_empty() || out.mfa.is_empty() {
@@ -377,7 +428,7 @@ impl Phonemizer {
     }
 }
 
-fn kokoro_ipa_phones(ipa: &str, tokens: &HashSet<char>) -> Vec<String> {
+fn kokoro_ipa_phones(ipa: &str, tokens: &HashSet<char>, scheme: Scheme) -> Vec<String> {
     let chars: Vec<char> = ipa.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -385,31 +436,32 @@ fn kokoro_ipa_phones(ipa: &str, tokens: &HashSet<char>) -> Vec<String> {
         let ch = chars[i];
         let next = chars.get(i + 1).copied();
         let mapped: String = match (ch, next) {
-            ('d', Some('ʒ')) => {
+            // Only the multi-lang model spells affricates as one phone.
+            ('d', Some('ʒ')) if scheme == Scheme::MultiLang => {
                 i += 1;
                 "ʤ".into()
             }
-            ('t', Some('ʃ')) => {
+            ('t', Some('ʃ')) if scheme == Scheme::MultiLang => {
                 i += 1;
                 "ʧ".into()
             }
-            ('t', Some('s')) => {
+            ('t', Some('s')) if scheme == Scheme::MultiLang => {
                 i += 1;
                 "ʦ".into()
             }
-            ('t', Some('ɕ')) => {
+            ('t', Some('ɕ')) if scheme == Scheme::MultiLang => {
                 i += 1;
                 "ʨ".into()
             }
-            ('d', Some('z')) => {
+            ('d', Some('z')) if scheme == Scheme::MultiLang => {
                 i += 1;
                 "ʣ".into()
             }
-            ('d', Some('ʑ')) => {
+            ('d', Some('ʑ')) if scheme == Scheme::MultiLang => {
                 i += 1;
                 "ʥ".into()
             }
-            _ => kokoro_ipa_char(ch),
+            _ => kokoro_ipa_char(ch, scheme),
         };
         for c in mapped.chars() {
             if tokens.is_empty() || tokens.contains(&c) {
@@ -421,10 +473,19 @@ fn kokoro_ipa_phones(ipa: &str, tokens: &HashSet<char>) -> Vec<String> {
     out
 }
 
-fn kokoro_ipa_char(ch: char) -> String {
+fn kokoro_ipa_char(ch: char, scheme: Scheme) -> String {
     match ch {
-        'ɚ' => "ɹə".into(),
-        'ɝ' => "ɹ".into(),
+        // The v1.0 model has ɚ in its vocabulary and spells the stressed rhotic
+        // as ɜː; the multi-lang model has neither and writes both as a schwa
+        // followed by ɹ.
+        'ɚ' => match scheme {
+            Scheme::KokoroV1_0 => "ɚ".into(),
+            Scheme::MultiLang => "əɹ".into(),
+        },
+        'ɝ' => match scheme {
+            Scheme::KokoroV1_0 => "ɜː".into(),
+            Scheme::MultiLang => "ɜɹ".into(),
+        },
         'ɫ' => "l".into(),
         'ʉ' => "u".into(),
         'ʏ' => "ɪ".into(),
@@ -665,7 +726,7 @@ mod tests {
             .map(str::to_owned)
             .into();
         let ipa = "ˌɛmˌɛstˈiː əv";
-        assert!(!kokoro_ipa_phones(ipa, &tokens).is_empty());
+        assert!(!kokoro_ipa_phones(ipa, &tokens, Scheme::MultiLang).is_empty());
         assert_eq!(
             mfa_ipa_phones(ipa, &known),
             ["ɛ", "m", "ɛ", "s", "t", "iː", "ə", "v"]
@@ -676,11 +737,8 @@ mod tests {
     #[ignore = "manual: needs downloaded lexicons and espeak-ng"]
     fn espeak_pronounces_words_missing_from_kokoro() {
         let dir = crate::voice::model_dir();
-        let mut p = Phonemizer::load(
-            &dir.join("kokoro-multi-lang-v1_1"),
-            &dir.join("english-mfa-v3.1.0"),
-        )
-        .unwrap();
+        let mut p =
+            Phonemizer::load(&dir, &dir.join("english-mfa-v3.1.0"), Scheme::MultiLang).unwrap();
         assert!(!p.knows_kokoro("conclusions"));
         let pronunciation = p.pronunciation("conclusions");
         let spelled = p.lexicon_pronunciation(&p.subwords("conclusions")).kokoro;
@@ -749,5 +807,80 @@ mod tests {
         );
         assert_eq!(number_words("2024"), ["two", "thousand", "twenty", "four"]);
         assert_eq!(number_words("0"), ["zero"]);
+    }
+
+    /// The phonemes the v1.0 model expects, taken from Kokoro's own lexicon.
+    #[test]
+    #[ignore = "manual: needs downloaded lexicons and espeak-ng"]
+    fn v1_0_lexicon_says_er_and_long_i() {
+        let dir = crate::voice::model_dir();
+        let mut p =
+            Phonemizer::load(&dir, &dir.join("english-mfa-v3.1.0"), Scheme::KokoroV1_0).unwrap();
+        let say = |p: &mut Phonemizer, word: &str| -> String {
+            p.phonemes(word)
+                .iter()
+                .filter_map(|c| char::from_u32(*c as u32))
+                .collect()
+        };
+        assert_eq!(say(&mut p, "errors"), "ˈɛɹɚz");
+        assert_eq!(say(&mut p, "previous"), "pɹˈiːviəs");
+        assert_eq!(say(&mut p, "parameters"), "pɚɹˈæmɪɾɚz");
+    }
+
+    #[test]
+    fn lexicon_reads_kokoro_pipe_format_and_skips_phrases() {
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-pipelex-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lex.txt");
+        fs::write(
+            &path,
+            "# Lexicon: word(s) || space-separated phones\n\
+             previous || p ɹˈ iː v i ə s\n\
+             a lot || ə l ˈ ɑ t\n\
+             a || ˈ e ɪ\n",
+        )
+        .unwrap();
+        let lex = Lexicon::load(&path).unwrap();
+        assert_eq!(
+            lex.get("previous").map(|p| p.join(" ")).as_deref(),
+            Some("p ɹˈ iː v i ə s")
+        );
+        assert_eq!(lex.get("a").map(|p| p.join(" ")).as_deref(), Some("ˈ e ɪ"));
+        assert_eq!(lex.get("lot"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rhotics_and_affricates_follow_the_scheme() {
+        let v10: HashSet<char> = "ɚɜːɹətpʃɛszˈfɪ".chars().collect();
+        let multi: HashSet<char> = "əɜɹtpʃɛszˈʧfɪ".chars().collect();
+        assert_eq!(
+            kokoro_ipa_phones("ˈɛɹɚz", &v10, Scheme::KokoroV1_0),
+            ["ˈ", "ɛ", "ɹ", "ɚ", "z"]
+        );
+        assert_eq!(
+            kokoro_ipa_phones("ˈɛɹɚz", &multi, Scheme::MultiLang),
+            ["ˈ", "ɛ", "ɹ", "ə", "ɹ", "z"]
+        );
+        assert_eq!(
+            kokoro_ipa_phones("pɹˈɝfɪt", &v10, Scheme::KokoroV1_0),
+            ["p", "ɹ", "ˈ", "ɜ", "ː", "f", "ɪ", "t"]
+        );
+        // The v1.0 model has no ʧ token, so espeak's "tʃ" stays two phones.
+        assert_eq!(
+            kokoro_ipa_phones("ˈtʃɛs", &v10, Scheme::KokoroV1_0),
+            ["ˈ", "t", "ʃ", "ɛ", "s"]
+        );
+        assert_eq!(
+            kokoro_ipa_phones("ˈtʃɛs", &multi, Scheme::MultiLang),
+            ["ˈ", "ʧ", "ɛ", "s"]
+        );
     }
 }

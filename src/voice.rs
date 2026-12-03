@@ -1,4 +1,4 @@
-use crate::phonemes::Phonemizer;
+use crate::phonemes::{Phonemizer, Scheme};
 use crate::text::{normalized, word_spans, WordSpan};
 use anyhow::{anyhow, ensure, Context, Result};
 use sherpa_onnx::{
@@ -308,7 +308,14 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let dir = model_dir();
     let kokoro = dir.join("kokoro-multi-lang-v1_1");
     let fa = dir.join("english-mfa-v3.1.0");
-    let mut phonemizer = Phonemizer::load(&kokoro, &fa)?;
+    // The phoneme stream must match the model built below: WebGPU and
+    // Kokoro-FastAPI run the v1.0 model, the CPU fallback the multi-lang one.
+    let scheme = if fastapi_enabled() || crate::webgpu_tts::enabled() {
+        Scheme::KokoroV1_0
+    } else {
+        Scheme::MultiLang
+    };
+    let mut phonemizer = Phonemizer::load(&dir, &fa, scheme)?;
 
     let mut overrides = Vec::new();
     let mut seen = HashSet::new();
@@ -605,9 +612,9 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     } else if crate::webgpu_tts::enabled() {
         crate::webgpu_tts::identity().hash(&mut hasher);
     } else {
-        // "-ws": the local lexicon stream now separates words with the
-        // space token, so older fused-phoneme caches must not be reused.
-        "kokoro-multi-lang-v1_1-ws".hash(&mut hasher);
+        // "-ws2": this stream separates words with the space token and spells
+        // ɚ as əɹ, so caches from before both changes must not be reused.
+        "kokoro-multi-lang-v1_1-ws2".hash(&mut hasher);
     }
     "english-mfa-v3.1.0".hash(&mut hasher);
     for (text, start) in sentences {
