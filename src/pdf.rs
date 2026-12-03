@@ -62,12 +62,42 @@ pub fn pdfium() -> Result<Pdfium> {
 fn expand_ligature(c: char) -> &'static str {
     match c {
         '\u{FB00}' => "ff",
-        '\u{FB01}' | '\u{F100}' | '\u{E001}' | '\u{E002}' => "fi",
-        '\u{FB02}' | '\u{F101}' => "fl",
+        '\u{FB01}' | '\u{F100}' | '\u{E001}' | '\u{E002}' | '\u{E00C}' => "fi",
+        '\u{FB02}' | '\u{F101}' | '\u{E00D}' => "fl",
         '\u{FB03}' | '\u{F102}' => "ffi",
         '\u{FB04}' | '\u{F103}' => "ffl",
         '\u{FB05}' | '\u{FB06}' => "st",
         _ => "",
+    }
+}
+
+/// Expands ligature glyphs, but only text-sized ones: this font reuses the
+/// same codepoints (U+E00C/U+E00D) for the tall parentheses around a fraction,
+/// and those would otherwise read as the word "fi" inside math.
+fn expand_ligatures(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for (i, &(c, b)) in tokens.iter().enumerate() {
+        let word = expand_ligature(c);
+        if word.is_empty() {
+            out.push((c, b));
+        } else if is_text_sized(tokens, i, b) {
+            out.extend(word.chars().map(|o| (o, b)));
+        }
+    }
+    out
+}
+
+/// A ligature is text-sized when it is no taller than the glyph beside it;
+/// the fraction delimiters are 2.4x their neighbours.
+fn is_text_sized(tokens: &[(char, CharBox)], i: usize, b: CharBox) -> bool {
+    let near = (0..i)
+        .rev()
+        .find(|&j| !tokens[j].0.is_whitespace())
+        .or_else(|| (i + 1..tokens.len()).find(|&j| !tokens[j].0.is_whitespace()))
+        .map(|j| tokens[j].1);
+    match near {
+        Some(n) => b.top - b.bottom <= (n.top - n.bottom).max(1.0) * 1.3,
+        None => true,
     }
 }
 
@@ -112,19 +142,12 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
                     }
                     continue;
                 }
-                let mut buf = [0u8; 4];
-                let expanded = match expand_ligature(c) {
-                    "" => c.encode_utf8(&mut buf),
-                    s => s,
-                };
-                for out in expanded.chars() {
-                    tokens.push((out, box_));
-                }
+                tokens.push((c, box_));
             }
         }
         // Math glyphs are spoken as words; each output char keeps the box of
         // the glyph it came from, so the word strip stays aligned.
-        for (out, box_) in crate::math::speak(&tokens) {
+        for (out, box_) in crate::math::speak(&expand_ligatures(&tokens)) {
             let start = text.len();
             text.push(out);
             chars.push((start, text.len(), box_));
@@ -216,15 +239,76 @@ pub fn screen_box(page: &PageLayout, b: CharBox, rect: egui::Rect) -> egui::Rect
 
 #[cfg(test)]
 mod tests {
-    use super::expand_ligature;
+    use super::{expand_ligature, expand_ligatures, CharBox};
+
+    fn box_at(bottom: f32, h: f32) -> CharBox {
+        CharBox {
+            page: 0,
+            left: 0.0,
+            bottom,
+            right: 1.0,
+            top: bottom + h,
+        }
+    }
+
+    fn text(tokens: &[(char, CharBox)]) -> String {
+        expand_ligatures(tokens)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
+    }
 
     #[test]
     fn private_use_ligatures_expand_to_letters() {
         assert_eq!(expand_ligature('\u{E001}'), "fi");
         assert_eq!(expand_ligature('\u{E002}'), "fi");
+        assert_eq!(expand_ligature('\u{E00C}'), "fi");
+        assert_eq!(expand_ligature('\u{E00D}'), "fl");
         assert_eq!(expand_ligature('\u{FB01}'), "fi");
         assert_eq!(expand_ligature('\u{FB03}'), "ffi");
         assert_eq!(expand_ligature('a'), "");
+    }
+
+    #[test]
+    fn ligatures_only_expand_when_text_sized() {
+        // pg5-7handbook.pdf: "first" uses U+E00C at 10.03pt, the same codepoint
+        // is the fraction's parenthesis at 26.09pt beside 6.9-10.9pt glyphs.
+        let glyph = box_at(0.0, 10.03);
+        let space = box_at(0.0, 0.0);
+        let word = [
+            ('e', glyph),
+            (' ', space),
+            ('\u{E00C}', glyph),
+            ('r', glyph),
+        ];
+        assert_eq!(text(&word), "e fir");
+        let paren = [('=', box_at(0.0, 10.88)), ('\u{E00C}', box_at(0.0, 26.09))];
+        assert_eq!(text(&paren), "=");
+    }
+
+    #[test]
+    #[ignore = "manual: check the fixture PDFs read the way they look"]
+    fn fixtures_extract_subscripts_and_ligatures() {
+        let pdfium = super::pdfium().unwrap();
+        let math = super::open(&pdfium, std::path::Path::new("pg57- mst374-handbook.pdf")).unwrap();
+        assert!(math.text.contains("x sub i"), "{}", math.text);
+        assert!(math.text.contains("y bar sub i"), "{}", math.text);
+        // Words with short x-height letters on the same baseline stay words.
+        assert!(math.text.contains("layer"), "{}", math.text);
+        assert!(math.text.contains("Deep"), "{}", math.text);
+        let prose = super::open(&pdfium, std::path::Path::new("pg5-7handbook.pdf")).unwrap();
+        assert!(prose.text.contains("first"), "{}", prose.text);
+        assert!(prose.text.contains("definitions"), "{}", prose.text);
+        assert!(prose.text.contains("infinity"), "{}", prose.text);
+        // Ligature glyphs expand into words, and short x-height letters in a
+        // prose word never read as subscripts.
+        assert!(prose.text.contains("floor"), "{}", prose.text);
+        assert!(!prose.text.contains(" sub "), "{}", prose.text);
+        // The whole handbook: subscripts spoken, prose words untouched.
+        let long = super::open(&pdfium, std::path::Path::new("mst374-handbook.pdf")).unwrap();
+        assert!(long.text.contains("x sub r"), "{}", long.text);
+        assert!(long.text.contains("function"), "{}", long.text);
+        assert!(long.text.contains("number"), "{}", long.text);
     }
 
     #[test]

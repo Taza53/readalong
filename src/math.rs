@@ -25,6 +25,56 @@ fn is_sup(prev: CharBox, cur: CharBox) -> bool {
     center(cur) > center(prev) + 0.8 && height(cur) < height(prev) * 0.85
 }
 
+/// Combining marks, plus this font's accent drawn over the letter before it
+/// (`ŷ` arrives as `y` followed by a separate tilde glyph).
+fn is_accent(c: char) -> bool {
+    matches!(c, '\u{304}' | '\u{305}' | '\u{AF}' | '\u{E024}')
+}
+
+/// Start of the alnum run a glyph belongs to, skipping accent overlays.
+fn run_start(tokens: &[(char, CharBox)], i: usize) -> usize {
+    let mut s = i;
+    while s > 0 {
+        let p = tokens[s - 1].0;
+        if p.is_alphanumeric() || is_accent(p) {
+            s -= 1;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// A letter drawn small and low against the glyph before it. Text fonts set
+/// every glyph of a word on one baseline, so the bottom offset is what keeps
+/// prose out: "layer" has short `a`, `y`, `e`, `r` but identical bottoms,
+/// while a real subscript's box bottom sits clear of the base's.
+fn is_letter_sub(base: CharBox, cur: CharBox) -> bool {
+    height(cur) < height(base) * 0.85
+        && (cur.bottom - base.bottom).abs() > 0.2
+        && center(cur) < center(base)
+}
+
+/// True when every glyph after `s` in its run is subscript-sized. Prose words
+/// contain at least one full-height or on-baseline glyph, which is what keeps
+/// them out: "first" has the `fi` ligature's own box right after `f`.
+fn sub_run(tokens: &[(char, CharBox)], s: usize) -> bool {
+    let base = tokens[s].1;
+    let mut k = s + 1;
+    while let Some((c, b)) = tokens.get(k) {
+        if is_accent(*c) {
+            k += 1;
+        } else if !c.is_alphanumeric() {
+            break;
+        } else if !is_letter_sub(base, *b) {
+            return false;
+        } else {
+            k += 1;
+        }
+    }
+    k > s + 1
+}
+
 fn emit(out: &mut Vec<(char, CharBox)>, word: &str, b: CharBox) {
     if !out.is_empty() && !word.is_empty() && out.last().is_some_and(|(c, _)| !c.is_whitespace()) {
         out.push((' ', b));
@@ -208,7 +258,7 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
         }
         // Combining macron / overline: "z̄" -> "z bar" where the PDF encodes
         // it as text (some PDFs draw it as a graphic instead).
-        if matches!(c, '\u{304}' | '\u{305}' | '\u{AF}') {
+        if is_accent(c) {
             bar_pending = true;
             i += 1;
             continue;
@@ -226,16 +276,11 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
         }
 
         if c.is_alphanumeric()
-            && (pending_bar
-                || tokens
-                    .get(i + 1)
-                    .is_some_and(|(n, _)| matches!(n, '\u{304}' | '\u{305}' | '\u{AF}')))
+            && (pending_bar || tokens.get(i + 1).is_some_and(|(n, _)| is_accent(*n)))
         {
             out.push((c, b));
             emit(&mut out, "bar", b);
-            let following = tokens
-                .get(i + 1)
-                .is_some_and(|(n, _)| matches!(n, '\u{304}' | '\u{305}' | '\u{AF}'));
+            let following = tokens.get(i + 1).is_some_and(|(n, _)| is_accent(*n));
             i += if following { 2 } else { 1 };
             continue;
         }
@@ -359,11 +404,23 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             i += 1;
             continue;
         }
-        // This font's private-use math glyph (an input/output variable).
-        if c == '\u{E024}' {
-            emit(&mut out, "y", b);
-            i += 1;
-            continue;
+        // A letter drawn small after a variable: x_i -> "x sub i", x_ij ->
+        // "x sub i j". Only the first glyph of the subscript says "sub".
+        if c.is_alphabetic() {
+            let s = run_start(tokens, i);
+            if s < i
+                && tokens[s].0.is_alphabetic()
+                && sub_run(tokens, s)
+                && is_letter_sub(tokens[s].1, b)
+            {
+                if (s + 1..i).all(|k| !tokens[k].0.is_alphanumeric()) {
+                    emit(&mut out, "sub", b);
+                }
+                let mut buf = [0u8; 4];
+                emit(&mut out, c.encode_utf8(&mut buf), b);
+                i += 1;
+                continue;
+            }
         }
 
         out.push((c, b));
@@ -432,6 +489,60 @@ mod tests {
             .into_iter()
             .map(|(c, _)| c)
             .collect()
+    }
+
+    fn speak_boxes(tokens: &[(char, CharBox)]) -> String {
+        speak(tokens).into_iter().map(|(c, _)| c).collect()
+    }
+
+    #[test]
+    fn subscript_letters_after_a_variable_are_spoken() {
+        // Measured on pg57- mst374-handbook.pdf page 1: bold `x` 7.08pt tall,
+        // its italic subscript `i` 5.34pt tall and 0.4pt lower.
+        let base = box_at(535.8, 7.1);
+        let sub = box_at(536.3, 5.3);
+        assert_eq!(speak_boxes(&[('x', base), ('i', sub)]), "x sub i");
+        assert_eq!(
+            speak_boxes(&[('x', base), ('i', sub), ('j', box_at(536.3, 5.2))]),
+            "x sub i j"
+        );
+        // ŷ_i: the letter, the tilde drawn over it, then the subscript.
+        assert_eq!(
+            speak_boxes(&[
+                ('y', box_at(522.3, 7.1)),
+                ('\u{E024}', box_at(531.2, 1.2)),
+                ('i', box_at(522.7, 5.3)),
+            ]),
+            "y bar sub i"
+        );
+        // A subscript on a Greek letter keeps working.
+        assert_eq!(speak_boxes(&[('σ', base), ('i', sub)]), "sigma sub i");
+    }
+
+    #[test]
+    fn short_letters_inside_prose_words_are_not_subscripts() {
+        // Measured on both fixture PDFs: "layer" and "Deep" have x-height
+        // glyphs 0.73x the ascender or capital before them, but on the same
+        // baseline, so they are not subscripts.
+        let layer: Vec<(char, CharBox)> = [
+            ('l', 684.91, 9.73),
+            ('a', 684.91, 7.11),
+            ('y', 684.91, 7.08),
+            ('e', 684.91, 7.11),
+        ]
+        .iter()
+        .map(|(c, y, h)| (*c, box_at(*y, *h)))
+        .collect();
+        let deep: Vec<(char, CharBox)> = [
+            ('D', 653.40, 9.65),
+            ('e', 653.40, 7.11),
+            ('e', 653.40, 7.11),
+        ]
+        .iter()
+        .map(|(c, y, h)| (*c, box_at(*y, *h)))
+        .collect();
+        assert_eq!(speak_boxes(&layer), "laye");
+        assert_eq!(speak_boxes(&deep), "Dee");
     }
 
     #[test]
