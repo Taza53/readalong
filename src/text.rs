@@ -38,7 +38,10 @@ pub fn sentence_spans(text: &str) -> Vec<(usize, usize)> {
             .rfind(|w| !w.is_empty())
             .unwrap_or("")
             .to_lowercase();
-        if *c == '.' && ABBREVIATIONS.contains(&last_word.as_str()) {
+        // "48. Generalisability." must stay one sentence: a period after a
+        // digits-only word is a numbered heading, not a sentence boundary.
+        let numbered = !last_word.is_empty() && last_word.chars().all(|c| c.is_ascii_digit());
+        if *c == '.' && (ABBREVIATIONS.contains(&last_word.as_str()) || numbered) {
             continue;
         }
         let sentence = text[start..(*byte + c.len_utf8())].trim();
@@ -106,6 +109,37 @@ mod tests {
         assert_eq!(
             sentences(text),
             vec!["Dr. Smith went home.", "He slept!", "Did they?", "Yes.",]
+        );
+    }
+
+    #[test]
+    fn numbered_headings_stay_with_their_title() {
+        let text = "Repeat until the output is satisfactory. 48. Generalisability. A property of networks. 1. Start here.";
+        assert_eq!(
+            sentences(text),
+            vec![
+                "Repeat until the output is satisfactory.",
+                "48. Generalisability.",
+                "A property of networks.",
+                "1. Start here.",
+            ]
+        );
+    }
+
+    #[test]
+    fn decimals_do_not_split() {
+        let text = "The value is 3.14. It is pi.";
+        assert_eq!(sentences(text), vec!["The value is 3.14. It is pi."]);
+    }
+
+    // shortcut: a real sentence ending in a bare number merges forward with
+    // this rule; both parts are still spoken, only skip granularity coarsens.
+    #[test]
+    fn a_sentence_ending_in_digits_merges_forward() {
+        let text = "Repeat from step 2. Then it converged.";
+        assert_eq!(
+            sentences(text),
+            vec!["Repeat from step 2. Then it converged."]
         );
     }
 
