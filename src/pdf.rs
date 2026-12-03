@@ -91,36 +91,43 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
             rotation,
         });
         let page_text = page.text()?;
+        let mut tokens: Vec<(char, CharBox)> = Vec::new();
         for ch in page_text.chars().iter() {
             let Some(s) = ch.unicode_string() else {
                 continue;
             };
+            let bounds = ch.loose_bounds()?;
+            let box_ = CharBox {
+                page: page_index,
+                left: bounds.left().value,
+                bottom: bounds.bottom().value,
+                right: bounds.right().value,
+                top: bounds.top().value,
+            };
             for c in s.chars() {
                 if c.is_whitespace() {
-                    if !text.is_empty() && !text.ends_with(' ') {
-                        text.push(' ');
+                    if !tokens.is_empty() && !tokens.last().is_some_and(|(t, _)| t.is_whitespace())
+                    {
+                        tokens.push((' ', box_));
                     }
                     continue;
                 }
-                let bounds = ch.loose_bounds()?;
-                let box_ = CharBox {
-                    page: page_index,
-                    left: bounds.left().value,
-                    bottom: bounds.bottom().value,
-                    right: bounds.right().value,
-                    top: bounds.top().value,
-                };
                 let mut buf = [0u8; 4];
                 let expanded = match expand_ligature(c) {
                     "" => c.encode_utf8(&mut buf),
                     s => s,
                 };
                 for out in expanded.chars() {
-                    let start = text.len();
-                    text.push(out);
-                    chars.push((start, text.len(), box_));
+                    tokens.push((out, box_));
                 }
             }
+        }
+        // Math glyphs are spoken as words; each output char keeps the box of
+        // the glyph it came from, so the word strip stays aligned.
+        for (out, box_) in crate::math::speak(&tokens) {
+            let start = text.len();
+            text.push(out);
+            chars.push((start, text.len(), box_));
         }
         if !text.is_empty() && !text.ends_with(' ') {
             text.push(' ');

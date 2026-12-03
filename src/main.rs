@@ -1,3 +1,4 @@
+mod math;
 mod pdf;
 mod phonemes;
 mod text;
