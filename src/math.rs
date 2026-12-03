@@ -18,11 +18,11 @@ fn height(b: CharBox) -> f32 {
 
 /// A digit drawn small and low relative to its neighbour is a subscript.
 fn is_sub(prev: CharBox, cur: CharBox) -> bool {
-    center(cur) < center(prev) - 0.8 && height(cur) < height(prev) * 0.75
+    center(cur) < center(prev) - 0.8 && height(cur) < height(prev) * 0.85
 }
 
 fn is_sup(prev: CharBox, cur: CharBox) -> bool {
-    center(cur) > center(prev) + 0.8 && height(cur) < height(prev) * 0.75
+    center(cur) > center(prev) + 0.8 && height(cur) < height(prev) * 0.85
 }
 
 fn emit(out: &mut Vec<(char, CharBox)>, word: &str, b: CharBox) {
@@ -125,6 +125,8 @@ fn greek(c: char) -> Option<&'static str> {
 const SYMBOLS: &[(char, &str)] = &[
     ('=', "is equal to"),
     ('≠', "is not equal to"),
+    ('+', "plus"),
+    ('−', "minus"),
     ('≃', "is approximately equal to"),
     ('≈', "is approximately equal to"),
     ('±', "plus or minus"),
@@ -238,6 +240,26 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             continue;
         }
 
+        // A matched pair of modulus bars: |z| -> "the modulus of z".
+        if c == '|' {
+            let closing = (i + 1..tokens.len())
+                .find(|&j| tokens[j].0 == '|' && (center(tokens[j].1) - center(b)).abs() < 2.0);
+            if let Some(j) = closing {
+                emit(&mut out, "the modulus of ", b);
+                for (ic, ib) in speak(&tokens[i + 1..j]) {
+                    out.push((ic, ib));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        // Radical sign: √a² + b² -> "the square root of a squared plus b squared".
+        if c == '√' {
+            emit(&mut out, "the square root of ", b);
+            i += 1;
+            continue;
+        }
+
         // A matched pair of norm bars: ∥A∥₂ -> "the two norm of A".
         if c == '∥' {
             let closing = (i + 1..tokens.len())
@@ -328,7 +350,12 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             && tokens[i - 1].0.is_alphanumeric()
             && is_sup(tokens[i - 1].1, b)
         {
-            emit(&mut out, digit(c).unwrap_or(""), b);
+            let word = match c {
+                '2' => "squared",
+                '3' => "cubed",
+                _ => digit(c).unwrap_or(""),
+            };
+            emit(&mut out, word, b);
             i += 1;
             continue;
         }
@@ -395,7 +422,7 @@ mod tests {
         let text: String = speak(&tokens).into_iter().map(|(c, _)| c).collect();
         assert_eq!(
             text,
-            "sigma sub one + x squared is approximately equal to sum"
+            "sigma sub one plus x squared is approximately equal to sum"
         );
     }
 
@@ -458,5 +485,36 @@ mod tests {
         assert_eq!(text, "z star");
         assert_eq!(speak_str("z\u{304}"), "z bar");
         assert_eq!(speak_str("\u{304}z"), "z bar");
+    }
+
+    #[test]
+    fn modulus_and_radical_are_spoken() {
+        // Boxes mirror the glyphs in the handbook: bars are tall, the radical
+        // is tall, and the exponent digits sit raised above a and b.
+        let letter = box_at(271.8, 6.9);
+        let bar = box_at(263.4, 18.6);
+        let radical = box_at(272.4, 18.6);
+        let exponent = box_at(277.0, 5.3);
+        let space = box_at(273.9, 0.0);
+        let tokens = [
+            ('|', bar),
+            ('z', letter),
+            ('|', bar),
+            (' ', space),
+            ('=', letter),
+            ('√', radical),
+            ('a', letter),
+            ('2', exponent),
+            (' ', space),
+            ('+', letter),
+            (' ', space),
+            ('b', letter),
+            ('2', exponent),
+        ];
+        let text: String = speak(&tokens).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            text,
+            "the modulus of z is equal to the square root of a squared plus b squared"
+        );
     }
 }
