@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use eframe::egui;
 pub use pdfium_render::prelude::Pdfium;
-use pdfium_render::prelude::{PdfPageRenderRotation, PdfRenderConfig, PdfiumError};
+use pdfium_render::prelude::{
+    PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageRenderRotation, PdfRenderConfig,
+    PdfiumError,
+};
 use std::path::{Path, PathBuf};
 
 use crate::voice::model_dir;
@@ -101,6 +104,52 @@ fn is_text_sized(tokens: &[(char, CharBox)], i: usize, b: CharBox) -> bool {
     }
 }
 
+/// Rules the PDF draws over a letter rather than printing them as a glyph:
+/// the bar of `z̄` in pg5-7handbook.pdf is a path object. Only a flat rule that
+/// spans one letter counts, so fraction bars and a radical's overline, which
+/// span several glyphs, stay out.
+fn drawn_bars(page: &PdfPage, tokens: &[(char, CharBox)]) -> Vec<(usize, CharBox)> {
+    let mut bars = Vec::new();
+    for object in page.objects().iter() {
+        if object.as_path_object().is_none() {
+            continue;
+        }
+        let Ok(quad) = object.bounds() else { continue };
+        let bar = CharBox {
+            page: 0,
+            left: quad.left().value,
+            bottom: quad.bottom().value,
+            right: quad.right().value,
+            top: quad.top().value,
+        };
+        if bar.top - bar.bottom > 1.5 || bar.right - bar.left > 12.0 {
+            continue;
+        }
+        for (i, (c, b)) in tokens.iter().enumerate() {
+            let above = bar.bottom - b.top;
+            if !c.is_alphabetic()
+                || !(0.2..=4.0).contains(&above)
+                || bar.left < b.left - 1.5
+                || bar.right > b.right + 1.5
+                || bar.right - bar.left < (b.right - b.left) * 0.7
+                || tokens
+                    .get(i + 1)
+                    .is_some_and(|(n, _)| crate::math::is_accent(*n))
+            {
+                continue;
+            }
+            bars.push((
+                i,
+                CharBox {
+                    page: b.page,
+                    ..bar
+                },
+            ));
+        }
+    }
+    bars
+}
+
 pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
     let doc = pdfium
         .load_pdf_from_file(path, None)
@@ -147,7 +196,14 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
         }
         // Math glyphs are spoken as words; each output char keeps the box of
         // the glyph it came from, so the word strip stays aligned.
-        for (out, box_) in crate::math::speak(&expand_ligatures(&tokens)) {
+        let mut tokens = expand_ligatures(&tokens);
+        // A drawn bar becomes the combining overline the speech already knows.
+        let mut bars = drawn_bars(&page, &tokens);
+        bars.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+        for (i, bar) in bars {
+            tokens.insert(i + 1, ('\u{305}', bar));
+        }
+        for (out, box_) in crate::math::speak(&tokens) {
             let start = text.len();
             text.push(out);
             chars.push((start, text.len(), box_));
@@ -305,6 +361,9 @@ mod tests {
         let prose = super::open(&pdfium, std::path::Path::new("pg5-7handbook.pdf")).unwrap();
         assert!(prose.text.contains("first"), "{}", prose.text);
         assert!(prose.text.contains("definitions"), "{}", prose.text);
+        // The bar of z̄ is a drawn rule, not a glyph: four conjugates plus the
+        // sentence that names the notation out loud.
+        assert_eq!(prose.text.matches("z bar").count(), 5, "{}", prose.text);
         assert!(prose.text.contains("infinity"), "{}", prose.text);
         // Ligature glyphs expand into words, and short x-height letters in a
         // prose word never read as subscripts.

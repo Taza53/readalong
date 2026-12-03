@@ -27,7 +27,7 @@ fn is_sup(prev: CharBox, cur: CharBox) -> bool {
 
 /// Combining marks, plus this font's accent drawn over the letter before it
 /// (`ŷ` arrives as `y` followed by a separate tilde glyph).
-fn is_accent(c: char) -> bool {
+pub(crate) fn is_accent(c: char) -> bool {
     matches!(c, '\u{304}' | '\u{305}' | '\u{AF}' | '\u{E024}')
 }
 
