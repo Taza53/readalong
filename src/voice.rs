@@ -321,7 +321,9 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let mut seen = HashSet::new();
     for (text, _) in sentences {
         for (word, _) in phonemizer.spoken_words(text) {
-            if seen.insert(word.clone()) && !phonemizer.knows_kokoro(&word) {
+            if seen.insert(word.clone())
+                && (!phonemizer.knows_kokoro(&word) || Phonemizer::is_letter_word(&word))
+            {
                 overrides.push(word);
             }
         }
@@ -616,7 +618,9 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
         // ɚ as əɹ, so caches from before both changes must not be reused.
         "kokoro-multi-lang-v1_1-ws2".hash(&mut hasher);
     }
-    "english-mfa-v3.1.0".hash(&mut hasher);
+    // "-letters": the aligner lexicon now names letters the way the voice does
+    // ("why" for y), which moves where every letter name is timed.
+    "english-mfa-v3.1.0-letters".hash(&mut hasher);
     for (text, start) in sentences {
         start.hash(&mut hasher);
         text.hash(&mut hasher);

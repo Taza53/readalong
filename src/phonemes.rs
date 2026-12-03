@@ -166,6 +166,29 @@ impl Phonemizer {
         self.kokoro.contains(&normalized(word))
     }
 
+    /// A word the TTS reads as a letter name ("y" -> "why"), which is the one
+    /// class of pronunciation no English lexicon gets right in both accents.
+    pub fn is_letter_word(word: &str) -> bool {
+        let key = normalized(word);
+        key.chars().count() == 1 && key.chars().next().is_some_and(|c| c.is_alphabetic())
+    }
+
+    /// The phones the forced aligner should look for in `word`'s audio. For a
+    /// letter that is the pronunciation the voice actually synthesises: the MFA
+    /// lexicon names letters the British way (`y i` for "ee", `z z ɛ d`), so a
+    /// symbol like ŷ_i aligned to a slice of "ee" instead of the "why" spoken.
+    pub fn aligner_phones(&mut self, word: &str) -> Vec<String> {
+        let key = normalized(word);
+        if Self::is_letter_word(&key) {
+            let ipa = self.pronunciation(&key).kokoro.join("");
+            let phones = mfa_ipa_phones(&ipa, &self.mfa.phones);
+            if !phones.is_empty() {
+                return phones;
+            }
+        }
+        self.pronunciation(&key).mfa
+    }
+
     /// Mirrors the forced aligner's tokenizer: lowercase, strip edge
     /// punctuation, keep punctuation inside words (`general-enquiries`).
     pub fn aligner_key(word: &str) -> String {
@@ -405,7 +428,7 @@ impl Phonemizer {
             if key.is_empty() || !seen.insert(key.clone()) {
                 continue;
             }
-            let phones = self.pronunciation(&key).mfa;
+            let phones = self.aligner_phones(&key);
             if phones.is_empty() {
                 return Err(anyhow!("No fallback pronunciation for {key}"));
             }
@@ -556,6 +579,11 @@ fn mfa_ipa_char(ch: char) -> String {
         'ɥ' => "j".into(),
         'ᵊ' => "ə".into(),
         'ᵻ' => "ɪ".into(),
+        // The aligner has no STRUT phone; its own lexicon writes ɐ for it.
+        'ʌ' => "ɐ".into(),
+        // The multi-lang model spells the START and END vowels as one phone.
+        'I' => "aj".into(),
+        'O' => "ow".into(),
         '̃' | 'ʰ' | 'ʲ' => String::new(),
         _ => ch.to_string(),
     }
@@ -659,6 +687,29 @@ mod tests {
         let tokens = token_chars("; 1\n. 4\nˈ 156\n  16\nɾ 125\n");
         assert!(tokens.contains(&' ') && tokens.contains(&';') && tokens.contains(&'ˈ'));
         assert!(!tokens.contains(&'1'));
+    }
+
+    #[test]
+    fn letter_words_align_like_the_voice() {
+        let mut p = Phonemizer::from_maps(
+            &[
+                ("y", &["wˈ", "a", "ɪ"]),
+                ("w", &["dˈ", "ʌ", "b", "ə", "l", "jˌ", "uː"]),
+                ("bar", &["bˈ", "ɑː", "ɹ"]),
+            ],
+            &[
+                ("y", &["i"]),
+                ("bar", &["b", "a"]),
+                ("why", &["w", "a", "ɪ"]),
+                ("but", &["b", "ɐ", "t"]),
+                ("double", &["d", "ɐ", "b", "ə", "l"]),
+                ("you", &["j", "uː"]),
+            ],
+        );
+        // The MFA lexicon calls "y" "ee"; the voice says "why".
+        assert_eq!(p.aligner_phones("y"), ["w", "a", "ɪ"]);
+        assert_eq!(p.aligner_phones("w"), ["d", "ɐ", "b", "ə", "l", "j", "uː"]);
+        assert_eq!(p.aligner_phones("bar"), ["b", "a"]);
     }
 
     #[test]
