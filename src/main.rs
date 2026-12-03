@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use voice::Book;
+use voice::{Book, TimedSentence};
 
 const BG: Color32 = Color32::from_rgb(18, 18, 18);
 const SIDEBAR: Color32 = Color32::from_rgb(25, 25, 25);
@@ -549,8 +549,8 @@ impl ReadAlong {
         let base = sentence.start_byte;
         let all = merge_line_boxes(&document.boxes(base, base + sentence.text.len()));
         let current = word
-            .and_then(|i| sentence.words.get(i))
-            .map(|w| merge_line_boxes(&document.boxes(base + w.start_byte, base + w.end_byte)))
+            .and_then(|i| cluster_range(document, sentence, base, i))
+            .map(|(start, end)| merge_line_boxes(&document.boxes(base + start, base + end)))
             .unwrap_or_default();
         (all, current)
     }
@@ -641,6 +641,65 @@ fn merge_line_boxes(boxes: &[CharBox]) -> Vec<CharBox> {
     lines.into_iter().map(|(_, _, _, b)| b).collect()
 }
 
+/// A printed symbol like ŷ_i is spoken as several words ("y bar sub i"), so the
+/// whole symbol lights up while any of its parts is spoken: the parts touch each
+/// other in the page, while words in prose are separated by a space.
+fn cluster_range(
+    document: &PdfBook,
+    sentence: &TimedSentence,
+    base: usize,
+    index: usize,
+) -> Option<(usize, usize)> {
+    let word = sentence.words.get(index)?;
+    let mut cluster = union_box(&document.boxes(base + word.start_byte, base + word.end_byte))?;
+    let mut span = (word.start_byte, word.end_byte);
+    for step in [-1, 1] {
+        let mut at = index;
+        while let Some(next_index) = at.checked_add_signed(step) {
+            let Some(next) = sentence.words.get(next_index) else {
+                break;
+            };
+            let Some(box_) =
+                union_box(&document.boxes(base + next.start_byte, base + next.end_byte))
+            else {
+                break;
+            };
+            if !attached(cluster, box_) {
+                break;
+            }
+            cluster = union_box(&[cluster, box_])?;
+            if step < 0 {
+                span.0 = next.start_byte;
+            } else {
+                span.1 = next.end_byte;
+            }
+            at = next_index;
+        }
+    }
+    Some(span)
+}
+
+fn union_box(boxes: &[CharBox]) -> Option<CharBox> {
+    let mut out = *boxes.first()?;
+    for b in &boxes[1..] {
+        out.left = out.left.min(b.left);
+        out.right = out.right.max(b.right);
+        out.bottom = out.bottom.min(b.bottom);
+        out.top = out.top.max(b.top);
+    }
+    Some(out)
+}
+
+/// Two boxes come from one symbol when they touch, or sit above or below each
+/// other with less than a space between them. 4pt is the most a bar can sit
+/// above a subscript; words in prose are 4pt apart sideways, which is what
+/// keeps them out of each other's cluster.
+fn attached(a: CharBox, b: CharBox) -> bool {
+    a.page == b.page
+        && (b.left - a.right).max(a.left - b.right) <= 1.5
+        && a.top.min(b.top) - a.bottom.max(b.bottom) > -4.0
+}
+
 /// Turns a white PDF page into a transparent layer containing only the ink.
 /// Keeping the original ink color lets highlights sit behind the glyphs.
 fn ink_mask(rgba: &[u8]) -> Vec<u8> {
@@ -691,7 +750,7 @@ fn word_at(
 ) -> Option<f32> {
     let mut best: Option<(f32, f32)> = None;
     for sentence in &book.sentences {
-        for word in &sentence.words {
+        for (index, word) in sentence.words.iter().enumerate() {
             let start = sentence.start_byte + word.start_byte;
             let end = sentence.start_byte + word.end_byte;
             for b in document
@@ -705,7 +764,13 @@ fn word_at(
                 }
                 let area = box_rect.width() * box_rect.height();
                 if best.is_none_or(|(smallest, _)| area < smallest) {
-                    best = Some((area, sentence.start + word.start));
+                    // A click on any part of a symbol like ŷ_i restarts the symbol.
+                    let group = cluster_range(document, sentence, sentence.start_byte, index)
+                        .and_then(|(first, _)| {
+                            sentence.words.iter().find(|w| w.start_byte == first)
+                        })
+                        .unwrap_or(word);
+                    best = Some((area, sentence.start + group.start));
                 }
             }
         }
@@ -1508,6 +1573,50 @@ mod smoke {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 800.0));
         let clicked = word_at(&book, &doc, 0, egui::pos2(75.0, 775.0), &doc.pages[0], rect);
         assert_eq!(clicked, Some(2.8));
+    }
+
+    #[test]
+    #[ignore = "manual: needs the fixture PDF in the repo"]
+    fn highlights_the_whole_symbol() {
+        let pdfium = pdf::pdfium().unwrap();
+        let doc = pdf::open(&pdfium, Path::new("pg57- mst374-handbook.pdf")).unwrap();
+        let at = doc.text.rfind("y bar sub i").unwrap();
+        let (start, end) = crate::text::sentence_spans(&doc.text)
+            .into_iter()
+            .find(|&(a, b)| a <= at && at < b)
+            .unwrap();
+        let sentence = TimedSentence {
+            text: doc.text[start..end].to_string(),
+            words: crate::text::word_spans(&doc.text[start..end])
+                .iter()
+                .map(|w| TimedWord {
+                    start_byte: w.start,
+                    end_byte: w.end,
+                    start: 0.0,
+                    end: 0.0,
+                })
+                .collect(),
+            start: 0.0,
+            start_byte: start,
+        };
+        let index = |word: &str| {
+            sentence
+                .words
+                .iter()
+                .position(|w| &sentence.text[w.start_byte..w.end_byte] == word)
+                .unwrap()
+        };
+        let (first, last) = cluster_range(&doc, &sentence, start, index("bar")).unwrap();
+        assert_eq!(&sentence.text[first..last], "y bar sub i");
+        let cluster = union_box(&doc.boxes(start + first, start + last)).unwrap();
+        let letter = doc.boxes(start + first, start + first + 1)[0];
+        assert!(cluster.top > letter.top, "the rule is not included");
+        assert!(
+            cluster.right > letter.right,
+            "the subscript is not included"
+        );
+        let (first, last) = cluster_range(&doc, &sentence, start, index("Calculate")).unwrap();
+        assert_eq!(&sentence.text[first..last], "Calculate");
     }
 
     #[test]
