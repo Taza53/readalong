@@ -401,6 +401,34 @@ fn append_chunk(book: &mut Book, chunk: Book) {
     book.cached &= chunk.cached;
 }
 
+/// Groups consecutive sentences into decode calls of roughly `target` tokens,
+/// folding a short remainder into the previous call when it still fits.
+fn decode_groups(counts: &[usize], target: usize) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    let mut total = 0;
+    for (i, &count) in counts.iter().enumerate() {
+        current.push(i);
+        total += count;
+        if total >= target {
+            groups.push(std::mem::take(&mut current));
+            total = 0;
+        }
+    }
+    if !current.is_empty() {
+        let last = groups.len();
+        let fits = groups.last().is_some_and(|previous| {
+            previous.iter().map(|&i| counts[i]).sum::<usize>() + total <= 200
+        });
+        if total < target / 2 && fits {
+            groups[last - 1].extend(current);
+        } else {
+            groups.push(current);
+        }
+    }
+    groups
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_chunk(
     sentences: &[(String, usize)],
@@ -411,7 +439,9 @@ fn synthesize_chunk(
     mut tts: Option<&mut Tts>,
     aligner: &ForcedAligner,
     tts_time: &mut std::time::Duration,
+    phon_time: &mut std::time::Duration,
     align_time: &mut std::time::Duration,
+    tail_time: &mut std::time::Duration,
     emit: &mut impl FnMut(PrepareEvent),
 ) -> Result<Book> {
     let mut chunk = Book {
@@ -422,44 +452,78 @@ fn synthesize_chunk(
         cached: false,
     };
 
-    let batch_started = std::time::Instant::now();
-    let batch = if let Some(tts) = tts.as_deref_mut() {
-        let items: Vec<(String, Vec<i32>)> = sentences
+    // Phonemizing is CPU work (espeak-ng calls), so it is timed apart from the
+    // model work: it is the part that can overlap with the GPU decoder.
+    let phon_started = std::time::Instant::now();
+    let items: Vec<(String, Vec<i32>)> = if tts.is_some() {
+        sentences
             .iter()
             .map(|(text, _)| (text.clone(), phonemizer.phonemes(text)))
-            .collect();
-        Some(
-            tts.synthesize_batch(&items)
-                .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?,
-        )
+            .collect()
     } else {
-        None
+        Vec::new()
     };
-    if batch.is_some() {
-        *tts_time += batch_started.elapsed();
-    }
+    *phon_time += phon_started.elapsed();
+    let rate = tts.as_deref().map_or(24_000, Tts::sample_rate);
 
-    for (i, (text, start_byte)) in sentences.iter().enumerate() {
-        let sentence_started = std::time::Instant::now();
-        let (samples, rate) = if let Some(batch) = &batch {
-            (
-                batch[i].clone(),
-                tts.as_deref().map_or(24_000, Tts::sample_rate),
-            )
+    // WebGPU decode calls producing ~120-150 tokens are ~2x cheaper per audio
+    // second than one call per sentence. Group consecutive sentences until they
+    // fill that window; CPU and FastAPI keep one call per sentence.
+    let target = if matches!(tts.as_deref(), Some(Tts::WebGpu(_))) {
+        130
+    } else {
+        1
+    };
+    let counts: Vec<usize> = items.iter().map(|(_, phonemes)| phonemes.len()).collect();
+    for group in decode_groups(&counts, target) {
+        let merged_text = if group.len() == 1 {
+            sentences[group[0]].0.clone()
         } else {
-            (
-                synthesize_fastapi(text)
-                    .with_context(|| format!("FastAPI failed on sentence {}", first_done + i))?,
-                24_000,
-            )
+            group
+                .iter()
+                .map(|&i| sentences[i].0.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
-        if batch.is_none() {
-            *tts_time += sentence_started.elapsed();
+        let mut merged_phonemes = Vec::new();
+        for (n, &i) in group.iter().enumerate() {
+            if n > 0 {
+                merged_phonemes.push(' ' as i32);
+            }
+            if let Some((_, phonemes)) = items.get(i) {
+                merged_phonemes.extend_from_slice(phonemes);
+            }
         }
-        let align_started = std::time::Instant::now();
+
+        let synth_started = std::time::Instant::now();
+        let mut samples = if let Some(tts) = tts.as_deref_mut() {
+            tts.synthesize_batch(&[(merged_text.clone(), merged_phonemes)])
+                .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?
+                .remove(0)
+        } else {
+            synthesize_fastapi(&merged_text)
+                .with_context(|| format!("FastAPI failed on sentence {}", first_done + group[0]))?
+        };
+        *tts_time += synth_started.elapsed();
         let duration = samples.len() as f32 / rate as f32;
 
-        let spoken = phonemizer.spoken_words(text);
+        let align_started = std::time::Instant::now();
+        let mut spans = Vec::new();
+        let mut spoken = Vec::new();
+        let mut counts = Vec::new();
+        for &i in &group {
+            let text = &sentences[i].0;
+            let offset = spans.len();
+            spoken.extend(
+                phonemizer
+                    .spoken_words(text)
+                    .into_iter()
+                    .map(|(word, index)| (word, index + offset)),
+            );
+            let sentence_spans = word_spans(text);
+            counts.push(sentence_spans.len());
+            spans.extend(sentence_spans);
+        }
         let align_text = spoken
             .iter()
             .map(|(word, _)| word.as_str())
@@ -475,30 +539,49 @@ fn synthesize_chunk(
                 .map(|tier| tier.intervals)
                 .unwrap_or_default(),
             None => {
-                let snippet: String = text.chars().take(60).collect();
+                let snippet: String = merged_text.chars().take(60).collect();
                 eprintln!(
-                    "Forced alignment failed on sentence {} ({snippet}); using even word timing",
-                    first_done + i
+                    "Forced alignment failed in chunk at {} ({snippet}); using even word timing",
+                    first_done + group[0]
                 );
                 Vec::new()
             }
         };
         *align_time += align_started.elapsed();
+        let tail_started = std::time::Instant::now();
 
-        let words = align_words(&word_spans(text), &spoken, &intervals, duration);
-        let start = base_duration + chunk.duration;
+        let words = align_words(&spans, &spoken, &intervals, duration);
+        let group_start = chunk.duration;
+        let mut cursor = 0;
+        for (n, &i) in group.iter().enumerate() {
+            let (text, start_byte) = &sentences[i];
+            let mut sentence_words = words[cursor..cursor + counts[n]].to_vec();
+            cursor += counts[n];
+            // A merged stream has no silent gap between sentences: start each
+            // sentence at its first aligned word and make that word relative.
+            let offset = if group.len() > 1 {
+                sentence_words.first().map_or(0.0, |word| word.start.max(0.0))
+            } else {
+                0.0
+            };
+            for word in &mut sentence_words {
+                word.start -= offset;
+                word.end -= offset;
+            }
+            chunk.sentences.push(TimedSentence {
+                text: text.clone(),
+                words: sentence_words,
+                start: base_duration + group_start + offset,
+                start_byte: *start_byte,
+            });
+            emit(PrepareEvent::Progress {
+                done: first_done + i + 1,
+                total,
+            });
+        }
         chunk.duration += duration;
-        chunk.sentences.push(TimedSentence {
-            text: text.clone(),
-            words,
-            start,
-            start_byte: *start_byte,
-        });
-        chunk.samples.extend_from_slice(&samples);
-        emit(PrepareEvent::Progress {
-            done: first_done + i + 1,
-            total,
-        });
+        chunk.samples.append(&mut samples);
+        *tail_time += tail_started.elapsed();
     }
     Ok(chunk)
 }
@@ -523,7 +606,9 @@ pub fn prepare(
 
     let mut resources: Option<Resources> = None;
     let mut tts_time = std::time::Duration::ZERO;
+    let mut phon_time = std::time::Duration::ZERO;
     let mut align_time = std::time::Duration::ZERO;
+    let mut tail_time = std::time::Duration::ZERO;
     let mut saves = Vec::new();
     let mut done = 0;
 
@@ -554,7 +639,9 @@ pub fn prepare(
             res.tts.as_mut(),
             &res.aligner,
             &mut tts_time,
+            &mut phon_time,
             &mut align_time,
+            &mut tail_time,
             &mut emit,
         )?;
         done += chunk.sentences.len();
@@ -574,15 +661,20 @@ pub fn prepare(
         append_chunk(&mut book, chunk);
     }
 
+    let save_started = std::time::Instant::now();
     for save in saves {
         let _ = save.join();
     }
+    let save_wait = save_started.elapsed();
     eprintln!(
-        "prepared {} sentences in {:?} (tts {:?}, align {:?})",
+        "prepared {} sentences in {:?} (tts {:?}, phonemize {:?}, align {:?}, book {:?}, cache wait {:?})",
         total,
         started.elapsed(),
         tts_time,
-        align_time
+        phon_time,
+        align_time,
+        tail_time,
+        save_wait
     );
     Ok(book)
 }
@@ -607,6 +699,10 @@ fn cache_dir_for(pdf: &Path) -> PathBuf {
 fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     let mut hasher = DefaultHasher::new();
     "readalong-audio-cache-v3-chunked".hash(&mut hasher);
+    // Grouped WebGPU calls move word timings, so old audio cannot be reused.
+    if crate::webgpu_tts::enabled() {
+        "grouped-v1".hash(&mut hasher);
+    }
     pdf_id(pdf).hash(&mut hasher);
     // Audio differs per backend, so never reuse one backend's cache for another.
     if fastapi_enabled() {
@@ -963,6 +1059,17 @@ fn fill(words: &mut [TimedWord], from: f32, to: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_groups_pair_short_sentences_and_keep_long_ones_separate() {
+        assert_eq!(
+            decode_groups(&[60, 60, 60, 60], 130),
+            vec![vec![0, 1, 2], vec![3]]
+        );
+        assert_eq!(decode_groups(&[80, 80, 30], 130), vec![vec![0, 1, 2]]);
+        assert_eq!(decode_groups(&[200, 30], 130), vec![vec![0], vec![1]]);
+        assert_eq!(decode_groups(&[60, 60, 60], 1), vec![vec![0], vec![1], vec![2]]);
+    }
 
     fn iv(start: f32, end: f32, text: &str) -> AlignmentInterval {
         AlignmentInterval {

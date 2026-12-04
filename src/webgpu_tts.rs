@@ -41,6 +41,32 @@ fn physical_cores() -> usize {
     }
 }
 
+/// Benchmark override, unset in normal use: `READALONG_TIMING=1` prints how much
+/// of synthesis was the CPU encoder, the WebGPU decoder and the low-pass filter.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value == "1")
+}
+
+static ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DECODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ENCODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DECODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILTER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AUDIO_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record(
+    stage: &std::sync::atomic::AtomicU64,
+    calls: &std::sync::atomic::AtomicU64,
+    started: Instant,
+) {
+    stage.fetch_add(
+        started.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// WebGPU is the default backend; only `READALONG_TTS=fastapi` or `cpu` opt out.
 pub fn enabled() -> bool {
     matches!(
@@ -160,6 +186,8 @@ struct TensorData {
 }
 
 struct Encoded {
+    /// Token count of the request, for the `READALONG_TIMING=1` call log.
+    tokens: usize,
     features: TensorData,
     reshape: TensorData,
     reshape_1: TensorData,
@@ -189,6 +217,7 @@ fn encode(encoder: &mut Session, request: &EncodeRequest) -> Result<Encoded> {
         })
     };
     Ok(Encoded {
+        tokens: request.ids.len(),
         features: take(ENC_FEATURES)?,
         reshape: take(ENC_RESHAPE)?,
         reshape_1: take(ENC_RESHAPE_1)?,
@@ -227,6 +256,7 @@ fn take_encoded(
 }
 
 pub struct Kokoro {
+    clock: Instant,
     decoder: Session,
     decoder_model: PathBuf,
     gpu: bool,
@@ -235,6 +265,25 @@ pub struct Kokoro {
     requests: Vec<std::sync::mpsc::Sender<EncodeRequest>>,
     encoded: std::sync::mpsc::Receiver<(usize, Result<Encoded>)>,
     next_worker: usize,
+}
+
+impl Drop for Kokoro {
+    fn drop(&mut self) {
+        if !env_flag("READALONG_TIMING") {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        eprintln!(
+            "timing: encode {} ms / {} calls, decode {} ms / {} calls, low-pass {} ms, {} s audio ({})",
+            ENCODE_NS.load(Relaxed) as f64 / 1e6,
+            ENCODE_CALLS.load(Relaxed),
+            DECODE_NS.load(Relaxed) as f64 / 1e6,
+            DECODE_CALLS.load(Relaxed),
+            FILTER_NS.load(Relaxed) as f64 / 1e6,
+            AUDIO_SAMPLES.load(Relaxed) as f64 / SAMPLE_RATE as f64,
+            if self.gpu { "WebGPU" } else { "CPU" }
+        );
+    }
 }
 
 impl Kokoro {
@@ -297,7 +346,11 @@ impl Kokoro {
             std::thread::spawn(move || {
                 while let Ok(request) = incoming.recv() {
                     let seq = request.seq;
+                    let started = Instant::now();
                     let result = encode(&mut encoder, &request);
+                    if result.is_ok() {
+                        record(&ENCODE_NS, &ENCODE_CALLS, started);
+                    }
                     if results.send((seq, result)).is_err() {
                         break;
                     }
@@ -313,6 +366,7 @@ impl Kokoro {
             if gpu { "WebGPU" } else { "CPU" }
         );
         Ok(Self {
+            clock: started,
             decoder,
             decoder_model,
             gpu,
@@ -342,8 +396,23 @@ impl Kokoro {
 
     fn decode_encoded(&mut self, encoded: &Encoded, style_index: usize) -> Result<Vec<f32>> {
         let style = &self.voice[style_index * 256..(style_index + 1) * 256];
+        let started = Instant::now();
         match decode(&mut self.decoder, encoded, style) {
-            Ok(samples) => Ok(samples),
+            Ok(samples) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                AUDIO_SAMPLES.fetch_add(samples.len() as u64, Relaxed);
+                record(&DECODE_NS, &DECODE_CALLS, started);
+                if env_flag("READALONG_TIMING") {
+                    eprintln!(
+                        "decode ms={:.3} tokens={} samples={} t={}",
+                        started.elapsed().as_secs_f64() * 1e3,
+                        encoded.tokens,
+                        samples.len(),
+                        self.clock.elapsed().as_millis()
+                    );
+                }
+                Ok(samples)
+            }
             Err(error) if self.gpu => {
                 eprintln!("webgpu: GPU inference failed ({error:#}); using the CPU provider");
                 self.decoder =
@@ -366,7 +435,9 @@ impl Kokoro {
             let encoded = take_encoded(&self.encoded, &mut pending, &mut next_seq)?;
             samples.extend(self.decode_encoded(&encoded, style_index)?);
         }
+        let started = Instant::now();
         low_pass(&mut samples, FILTER_HZ);
+        record(&FILTER_NS, &FILTER_CALLS, started);
         Ok(samples)
     }
 
@@ -401,7 +472,9 @@ impl Kokoro {
             }
         }
         for samples in &mut out {
+            let started = Instant::now();
             low_pass(samples, FILTER_HZ);
+            record(&FILTER_NS, &FILTER_CALLS, started);
         }
         Ok(out)
     }
@@ -412,6 +485,143 @@ mod tests {
     use super::{
         cpu_threads, low_pass, map_tokens, physical_cores, plan, split_tokens, SAMPLE_RATE,
     };
+
+    /// Wall time of the WebGPU decoder for different token counts, three calls of
+    /// each size to expose per-shape setup cost. Run with
+    /// `READALONG_TIMING=1 cargo test --release --lib -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn decode_cost_by_token_count() {
+        let dir = crate::voice::model_dir().join("kokoro-v1_0-onnx");
+        let mut kokoro =
+            super::Kokoro::load(&dir).unwrap_or_else(|error| panic!("{error:#}"));
+        let sizes = std::env::var("READALONG_SIZES")
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|value| value.trim().parse::<usize>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or(vec![40, 70, 95, 110, 128, 150, 200, 250, 350, 510]);
+        let phoneme = std::env::var("READALONG_CHAR")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().next().unwrap() as i32)
+            .unwrap_or(b'h' as i32);
+        for tokens in sizes {
+            for _ in 0..3 {
+                let phonemes = vec![phoneme; tokens];
+                let started = std::time::Instant::now();
+                let out = kokoro.synthesize_batch(&[phonemes]).unwrap();
+                eprintln!(
+                    "size {} -> {:?} for {} s audio",
+                    tokens,
+                    started.elapsed(),
+                    out[0].len() as f64 / SAMPLE_RATE as f64
+                );
+            }
+        }
+    }
+
+    /// What a padded decode call sounds like: real tokens followed by zero padding
+    /// up to a longer style row. Prints where the audio ends so the trim rule can
+    /// be checked (`READALONG_TIMING=1 cargo test --release --bin readalong
+    /// decode_padding -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn decode_padding_leaves_trailing_silence() {
+        let dir = crate::voice::model_dir().join("kokoro-v1_0-onnx");
+        let mut kokoro = super::Kokoro::load(&dir).unwrap_or_else(|error| panic!("{error:#}"));
+        let rows = kokoro.voice.len() / 256;
+        let vowel = kokoro.vocab[&'a'];
+        let fricative = kokoro.vocab[&'f'];
+        for (real, target) in [(20, 20), (43, 43), (43, 90), (43, 130), (43, 170)] {
+            let mut ids = vec![0];
+            for i in 0..real {
+                ids.push(if i % 2 == 0 { vowel } else { fricative });
+            }
+            if real % 2 == 0 {
+                ids.push(vowel);
+            }
+            ids.push(0);
+            ids.resize(target + 2, 0);
+            let style = target.min(rows - 1);
+            let mut pending = std::collections::BTreeMap::new();
+            let mut next = 0;
+            kokoro.request(0, &ids, style).unwrap();
+            let encoded = super::take_encoded(&kokoro.encoded, &mut pending, &mut next).unwrap();
+            let started = std::time::Instant::now();
+            let samples = kokoro.decode_encoded(&encoded, style).unwrap();
+            let loud = samples.iter().position(|s| s.abs() > 0.02);
+            let last = samples
+                .iter()
+                .rposition(|s| s.abs() > 0.02)
+                .unwrap_or(0);
+            eprintln!(
+                "real {} style {} -> {:?} for {:.2} s audio, first loud {:.2} s, last loud {:.2} s",
+                real,
+                style,
+                started.elapsed(),
+                samples.len() as f64 / SAMPLE_RATE as f64,
+                loud.map_or(0.0, |i| i as f64 / SAMPLE_RATE as f64),
+                last as f64 / SAMPLE_RATE as f64
+            );
+        }
+    }
+
+    /// What decoding groups of consecutive sentences in one call costs. Reads
+    /// one sentence per line from $READALONG_CORPUS and prints ms per audio
+    /// second for group sizes 1..4
+    /// (`READALONG_TIMING=1 cargo test --release --bin readalong decode_grouping -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn decode_grouping() {
+        let dir = crate::voice::model_dir().join("kokoro-v1_0-onnx");
+        let mut kokoro = super::Kokoro::load(&dir).unwrap_or_else(|error| panic!("{error:#}"));
+        let models = crate::voice::model_dir();
+        let mut phonemizer = crate::phonemes::Phonemizer::load(
+            &models,
+            &models.join("english-mfa-v3.1.0"),
+            crate::phonemes::Scheme::KokoroV1_0,
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        let corpus = std::env::var("READALONG_CORPUS").expect("READALONG_CORPUS");
+        let text = std::fs::read_to_string(&corpus).expect("corpus");
+        let streams: Vec<Vec<i32>> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| phonemizer.phonemes(line))
+            .collect();
+        let space = ' ' as i32;
+        for group in [1usize, 2, 3, 4] {
+            let mut ms = 0.0;
+            let mut samples = 0usize;
+            let mut calls = 0usize;
+            let mut tokens = Vec::new();
+            for chunk in streams.chunks(group) {
+                let mut merged = Vec::new();
+                for stream in chunk {
+                    merged.extend_from_slice(stream);
+                    merged.push(space);
+                }
+                merged.pop();
+                tokens.push(merged.len());
+                let started = std::time::Instant::now();
+                let audio = kokoro.synthesize(&merged).unwrap();
+                ms += started.elapsed().as_secs_f64() * 1e3;
+                samples += audio.len();
+                calls += 1;
+            }
+            eprintln!(
+                "group {group}: {} calls, tokens {:?}..{}, decode {:.1} ms for {:.1} s audio = {:.1} ms/s",
+                calls,
+                tokens.iter().min().unwrap_or(&0),
+                tokens.iter().max().unwrap_or(&0),
+                ms,
+                samples as f64 / SAMPLE_RATE as f64,
+                ms / (samples as f64 / SAMPLE_RATE as f64)
+            );
+        }
+    }
 
     #[test]
     fn encoder_thread_count_fits_the_machine() {
