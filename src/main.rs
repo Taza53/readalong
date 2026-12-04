@@ -1009,8 +1009,9 @@ impl eframe::App for ReadAlong {
         let width = ctx.viewport_rect().width();
         if width != self.last_width {
             self.last_width = width;
-            // A narrow window leaves the page too little room for both.
-            if width < 860.0 {
+            // A narrow window leaves the page too little room for both. The
+            // sidebar is 240 wide, so 700 keeps the page above ~450.
+            if width < 700.0 {
                 self.sidebar_open = false;
             }
         }
@@ -1044,7 +1045,7 @@ impl eframe::App for ReadAlong {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.sidebar_open {
             egui::Panel::left("sidebar")
-                .exact_size(280.0)
+                .exact_size(240.0)
                 // Panel-wide 12px inset so no content hugs the window edge.
                 .frame(
                     Frame::new()
