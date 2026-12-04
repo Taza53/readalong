@@ -1581,6 +1581,14 @@ impl ReadAlong {
             return;
         };
         let bytes = voice::cache_info(&pdf).bytes;
+        // The cost of undoing it, from the run that actually built this cache.
+        let rebuild = self
+            .timings
+            .get(&pdf)
+            .copied()
+            .or_else(|| voice::load_timing(&pdf))
+            .map(|t| (t.encode_ns + t.decode_ns) as f64 / 1e9)
+            .filter(|secs| *secs > 0.5);
         let mut close = false;
         // Stable id: a fresh id each frame restarts the modal, which also
         // breaks closing it by clicking the backdrop.
@@ -1590,9 +1598,12 @@ impl ReadAlong {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!(
-                    "{} — {} of cached audio will be removed.",
+                    "{} — {} of cached audio will be removed.{}",
                     file_name(&pdf),
-                    human_bytes(bytes)
+                    human_bytes(bytes),
+                    rebuild
+                        .map(|secs| format!(" Rebuilding takes about {} s.", secs.round() as i64))
+                        .unwrap_or_default()
                 ))
                 .color(MUTED)
                 .size(12.0),
@@ -1685,14 +1696,14 @@ impl ReadAlong {
                     .show(ui, |ui| {
                         ui.label(RichText::new("Encode").color(MUTED).size(12.0));
                         ui.label(format!(
-                            "last {:.1} ms · avg {:.1} ms/call",
+                            "last {:.1} ms · avg {:.1} ms per call",
                             ms(t.last_encode_ns),
                             ms(t.encode_ns) / t.encode_calls as f64
                         ));
                         ui.end_row();
                         ui.label(RichText::new("Decode").color(MUTED).size(12.0));
                         ui.label(format!(
-                            "last {:.1} ms · avg {:.1} ms/call · {:.1}× realtime",
+                            "last {:.1} ms · avg {:.1} ms per call · {:.1}× realtime",
                             ms(t.last_decode_ns),
                             ms(t.decode_ns) / t.decode_calls as f64,
                             t.audio_seconds / (t.decode_ns as f64 / 1e9)
@@ -1702,11 +1713,24 @@ impl ReadAlong {
                         ui.label(format_time(t.audio_seconds as f32));
                         ui.end_row();
                     });
-            } else {
                 ui.label(
-                    RichText::new("No synthesis timings yet")
+                    RichText::new("A call is one batch of sentences, not one sentence.")
+                        .color(MUTED)
+                        .size(11.0),
+                );
+            } else if cache.bytes == 0 {
+                ui.label(
+                    RichText::new("No audio yet. Press Play and ReadAlong builds it.")
                         .color(MUTED)
                         .size(12.0),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "No timings saved for this audio: it was built before timings were recorded.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
                 );
             }
         });
