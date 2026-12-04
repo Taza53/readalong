@@ -154,6 +154,8 @@ struct ReadAlong {
     library: Vec<PathBuf>,
     confirm_delete: Option<PathBuf>,
     info: Option<PathBuf>,
+    /// Entrance progress of whichever dialog is open: 0 when none is.
+    dialog_t: f32,
     timings: HashMap<PathBuf, webgpu_tts::Timing>,
     synth: Option<(PathBuf, webgpu_tts::Timing)>,
     /// Pending speed variant: (speed, stretched samples at the book's rate).
@@ -226,6 +228,7 @@ impl ReadAlong {
             library: load_library(),
             confirm_delete: None,
             info: None,
+            dialog_t: 0.0,
             timings: HashMap::new(),
             synth: None,
             stretch: None,
@@ -970,6 +973,22 @@ enum Glyph {
     Close,
 }
 
+/// A dialog's fill and scrim fade in together over 140ms, so the panel does
+/// not appear as a hard cut over the page.
+fn dialog_frame(ctx: &egui::Context, progress: f32) -> egui::Frame {
+    let ease = progress * (2.0 - progress);
+    egui::Frame::popup(&ctx.style_of(ctx.theme())).fill(Color32::from_rgba_unmultiplied(
+        BG.r(),
+        BG.g(),
+        BG.b(),
+        (255.0 * ease) as u8,
+    ))
+}
+
+fn dialog_backdrop(progress: f32) -> Color32 {
+    Color32::from_black_alpha((100.0 * progress * (2.0 - progress)) as u8)
+}
+
 /// A painter-drawn icon on a plain hit area: no button chrome, no icon dependency.
 fn glyph_button(ui: &mut egui::Ui, glyph: Glyph, color: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
@@ -1071,6 +1090,14 @@ impl eframe::App for ReadAlong {
             if slide.3 < 1.0 {
                 ctx.request_repaint();
             }
+        }
+        if self.info.is_some() || self.confirm_delete.is_some() {
+            if self.dialog_t < 1.0 {
+                self.dialog_t = (self.dialog_t + ctx.input(|i| i.stable_dt) / 0.14).min(1.0);
+                ctx.request_repaint();
+            }
+        } else {
+            self.dialog_t = 0.0;
         }
 
         if self.playing {
@@ -1638,44 +1665,51 @@ impl ReadAlong {
         let mut close = false;
         // Stable id: a fresh id each frame restarts the modal, which also
         // breaks closing it by clicking the backdrop.
-        let response = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("Delete cached audio?").strong().size(15.0));
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!(
-                    "{} — {} of cached audio will be removed.{}",
-                    file_name(&pdf),
-                    human_bytes(bytes),
-                    rebuild
-                        .map(|secs| format!(" Rebuilding takes about {} s.", secs.round() as i64))
-                        .unwrap_or_default()
-                ))
-                .color(MUTED)
-                .size(12.0),
-            );
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-                let danger = tone(
-                    ui,
-                    Color32::from_rgb(150, 52, 56),
-                    Color32::from_rgb(178, 66, 70),
-                    Color32::from_rgb(122, 40, 44),
-                    |ui| {
-                        ui.add(Button::new(
-                            RichText::new("Delete audio").color(Color32::WHITE),
-                        ))
-                    },
+        let t = self.dialog_t;
+        let response = egui::Modal::new(egui::Id::unique("confirm-delete"))
+            .frame(dialog_frame(ctx, t))
+            .backdrop_color(dialog_backdrop(t))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Delete cached audio?").strong().size(15.0));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} — {} of cached audio will be removed.{}",
+                        file_name(&pdf),
+                        human_bytes(bytes),
+                        rebuild
+                            .map(|secs| format!(
+                                " Rebuilding takes about {} s.",
+                                secs.round() as i64
+                            ))
+                            .unwrap_or_default()
+                    ))
+                    .color(MUTED)
+                    .size(12.0),
                 );
-                if danger.clicked() {
-                    self.clear_cache(&pdf);
-                    close = true;
-                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    let danger = tone(
+                        ui,
+                        Color32::from_rgb(150, 52, 56),
+                        Color32::from_rgb(178, 66, 70),
+                        Color32::from_rgb(122, 40, 44),
+                        |ui| {
+                            ui.add(Button::new(
+                                RichText::new("Delete audio").color(Color32::WHITE),
+                            ))
+                        },
+                    );
+                    if danger.clicked() {
+                        self.clear_cache(&pdf);
+                        close = true;
+                    }
+                });
             });
-        });
         if close || response.should_close() {
             self.confirm_delete = None;
         }
@@ -1692,7 +1726,11 @@ impl ReadAlong {
             .copied()
             .or_else(|| voice::load_timing(&pdf));
         let mut close = false;
-        let response = egui::Modal::new(egui::Id::unique("cache-info")).show(ctx, |ui| {
+        let t = self.dialog_t;
+        let response = egui::Modal::new(egui::Id::unique("cache-info"))
+            .frame(dialog_frame(ctx, t))
+            .backdrop_color(dialog_backdrop(t))
+            .show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Audio info").strong().size(15.0));
