@@ -1388,7 +1388,9 @@ impl eframe::App for ReadAlong {
                                 // Feedback belongs next to the control it describes.
                                 if ui.available_width() > 240.0 {
                                     ui.add_space(12.0);
-                                    ui.label(RichText::new(status).color(MUTED).size(12.0));
+                                    ui.label(
+                                        RichText::new(status.as_str()).color(MUTED).size(12.0),
+                                    );
                                 }
                             });
                         });
@@ -1426,6 +1428,14 @@ impl eframe::App for ReadAlong {
                                     });
                             });
                         });
+                        // The strip only exists with a document open, so
+                        // messages have to surface here instead.
+                        if !status.is_empty() {
+                            ui.add_space(14.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(status.as_str()).color(MUTED).size(12.0));
+                            });
+                        }
                         return;
                     }
                     let page_width = (ui.available_width() - 32.0).clamp(320.0, 720.0);
