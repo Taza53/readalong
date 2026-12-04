@@ -195,8 +195,10 @@ impl ReadAlong {
         let mut app = Self {
             path,
             limit,
-            status: "Choose a text-based PDF. Run scripts/setup-models.sh once before first use."
-                .to_string(),
+            // No greeting line: the empty viewer and the field's hint already
+            // say what to do, and a missing model reports itself when a PDF
+            // is opened.
+            status: String::new(),
             receiver: None,
             book: None,
             pdfium: None,
