@@ -10,12 +10,6 @@ pronunciations for words missing from Kokoro's lexicon (including words whose MF
 entry has bad IPA), and MFA provides true word-level forced alignment. No word
 is skipped.
 
-The interface mirrors Speechify's observed layout — dark sidebar, rounded
-reader panel, white page and a floating bottom transport bar — with its blue
-highlight colors. It uses no Speechify API, voice, model or asset. The sidebar
-can be collapsed; clicking a word starts reading from there; the transport bar
-shows a visible progress bar with current/total time and plays cached audio at
-0.75x to 2x speed without pitch shift.
 
 ## Setup
 
