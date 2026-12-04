@@ -156,6 +156,11 @@ struct ReadAlong {
     info: Option<PathBuf>,
     timings: HashMap<PathBuf, webgpu_tts::Timing>,
     synth: Option<(PathBuf, webgpu_tts::Timing)>,
+    /// Pending speed variant: (speed, stretched samples at the book's rate).
+    stretch: Option<(f32, mpsc::Receiver<Result<(Vec<f32>, u32), String>>)>,
+    /// Speed picked while the audio is still being synthesized: stretching
+    /// partial audio would cache a variant that is too short.
+    pending_speed: Option<f32>,
 }
 
 impl ReadAlong {
@@ -223,6 +228,8 @@ impl ReadAlong {
             info: None,
             timings: HashMap::new(),
             synth: None,
+            stretch: None,
+            pending_speed: None,
         };
         if !app.path.is_empty() {
             app.load();
@@ -245,6 +252,8 @@ impl ReadAlong {
         self.status = "Opening PDF...".to_string();
         self.book = None;
         self.document = None;
+        self.stretch = None;
+        self.pending_speed = None;
         self.textures.clear();
         self.play_audio.clear();
         self.source_starts.clear();
@@ -372,6 +381,38 @@ impl ReadAlong {
     }
 
     fn poll(&mut self) {
+        // A stretched speed variant arrives from its worker thread; until it
+        // does, playback stays at the old speed rather than stalling.
+        let ready = match &self.stretch {
+            Some((_, rx)) => rx.try_recv().ok(),
+            None => None,
+        };
+        if let Some(result) = ready {
+            let (speed, _) = self.stretch.take().unwrap();
+            match result {
+                Ok((stretched, rate)) => {
+                    let original = book_time(self.position(), self.speed);
+                    let was_playing = self.playing;
+                    self.stop();
+                    self.speed = speed;
+                    self.play_audio = if rate == self.playback_rate {
+                        stretched
+                    } else {
+                        resample(&stretched, rate, self.playback_rate)
+                    };
+                    self.start_at(original);
+                    if !was_playing {
+                        if let Some(player) = &self.player {
+                            player.pause();
+                        }
+                        self.playing = false;
+                    }
+                    self.status = format!("Speed {speed}x");
+                }
+                Err(e) => self.status = format!("Could not change speed: {e}"),
+            }
+        }
+
         let Some((pdf, base)) = self.synth.clone() else {
             return;
         };
@@ -438,6 +479,9 @@ impl ReadAlong {
                     self.receiver = None;
                     self.last_scrolled = None;
                     self.hl_anim = None;
+                    if let Some(speed) = self.pending_speed.take() {
+                        self.set_speed(speed);
+                    }
                 }
                 PrepareMsg::Done(Err(e)) => {
                     self.status = e;
@@ -473,8 +517,20 @@ impl ReadAlong {
         if (speed - self.speed).abs() < 0.01 || self.book.is_none() {
             return;
         }
-        let original = book_time(self.position(), self.speed);
-        let was_playing = self.playing;
+        if self
+            .stretch
+            .as_ref()
+            .is_some_and(|(s, _)| (*s - speed).abs() < 0.01)
+        {
+            return;
+        }
+        if self.receiver.is_some() {
+            // The book is still growing; stretching now would cache a variant
+            // of the audio that exists so far.
+            self.pending_speed = Some(speed);
+            self.status = format!("Speed {speed}x when the audio is ready");
+            return;
+        }
         let Some(book) = &self.book else { return };
         let sentences: Vec<(String, usize)> = book
             .sentences
@@ -483,29 +539,18 @@ impl ReadAlong {
             .collect();
         let path = PathBuf::from(&self.path);
         let (samples, rate) = (book.samples.clone(), book.sample_rate);
-        let stretched = match voice::stretched_audio(&path, &sentences, &samples, rate, speed) {
-            Ok(stretched) => stretched,
-            Err(e) => {
-                self.status = format!("Could not change speed: {e:#}");
-                return;
-            }
-        };
-        let play_audio = if rate == self.playback_rate {
-            stretched
-        } else {
-            resample(&stretched, rate, self.playback_rate)
-        };
-        self.stop();
-        self.speed = speed;
-        self.play_audio = play_audio;
-        self.start_at(original);
-        if !was_playing {
-            if let Some(player) = &self.player {
-                player.pause();
-            }
-            self.playing = false;
-        }
-        self.status = format!("Speed {speed}x");
+        // Rubber Band processes the whole track in a subprocess: under a
+        // second for a short PDF, tens of seconds for an hour of audio, so it
+        // must not run on the UI thread.
+        let (tx, rx) = mpsc::channel();
+        self.stretch = Some((speed, rx));
+        self.status = format!("Time-stretching audio for {speed}x...");
+        std::thread::spawn(move || {
+            let result = voice::stretched_audio(&path, &sentences, &samples, rate, speed)
+                .map(|stretched| (stretched, rate))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+        });
     }
 
     fn start_at(&mut self, seconds: f32) {
