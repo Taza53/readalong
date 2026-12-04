@@ -7,8 +7,8 @@ mod webgpu_tts;
 
 use eframe::egui;
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke,
-    Vec2, Visuals,
+    Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Vec2,
+    Visuals,
 };
 use pdf::{CharBox, PdfBook, Pdfium};
 use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, MixerDeviceSink, Player};
@@ -29,9 +29,12 @@ const TEXT_SOFT: Color32 = Color32::from_gray(220);
 const WIDGET_BG: Color32 = Color32::from_rgb(48, 48, 48);
 const WIDGET_HOVER: Color32 = Color32::from_rgb(58, 58, 58);
 const WIDGET_ACTIVE: Color32 = Color32::from_rgb(72, 72, 72);
-const CONTROL_BG: Color32 = Color32::from_rgba_unmultiplied_const(31, 31, 31, 235);
 const CONTROL_STROKE: Color32 = Color32::from_rgb(64, 64, 64);
 const ACCENT: Color32 = Color32::from_rgb(84, 86, 244);
+// egui ignores Button::fill() for hover/press, so the accent buttons get
+// their state colours from the widget visuals instead.
+const ACCENT_HOVER: Color32 = Color32::from_rgb(110, 112, 255);
+const ACCENT_PRESS: Color32 = Color32::from_rgb(60, 62, 186);
 // Indigo-family tints so the highlight and the accent read as one system.
 const SENTENCE_HL: Color32 = Color32::from_rgb(222, 224, 255);
 const WORD_HL: Color32 = Color32::from_rgb(172, 174, 254);
@@ -143,6 +146,9 @@ struct ReadAlong {
     player_loaded: bool,
     playing: bool,
     last_scrolled: Option<usize>,
+    // Karaoke marker slide: (page, rect it left, rect it wants, progress 0..1).
+    hl_anim: Option<(usize, egui::Rect, egui::Rect, f32)>,
+    last_width: f32,
     sidebar_open: bool,
     speed: f32,
     library: Vec<PathBuf>,
@@ -206,6 +212,8 @@ impl ReadAlong {
             player_loaded: false,
             playing: false,
             last_scrolled: None,
+            hl_anim: None,
+            last_width: 0.0,
             sidebar_open: true,
             speed: 1.0,
             library: load_library(),
@@ -238,6 +246,7 @@ impl ReadAlong {
         self.textures.clear();
         self.play_audio.clear();
         self.source_starts.clear();
+        self.hl_anim = None;
         self.position_offset = 0.0;
         self.player_loaded = false;
         self.playing = false;
@@ -426,6 +435,7 @@ impl ReadAlong {
                     self.book = Some(book);
                     self.receiver = None;
                     self.last_scrolled = None;
+                    self.hl_anim = None;
                 }
                 PrepareMsg::Done(Err(e)) => {
                     self.status = e;
@@ -559,6 +569,7 @@ impl ReadAlong {
         self.textures.clear();
         self.play_audio.clear();
         self.last_scrolled = None;
+        self.hl_anim = None;
         self.status = "Document closed.".to_string();
     }
 
@@ -575,6 +586,7 @@ impl ReadAlong {
                     self.play_audio.clear();
                     self.receiver = None;
                     self.last_scrolled = None;
+                    self.hl_anim = None;
                     self.status = format!("Cache cleared for {name}. Reload to regenerate.");
                 } else {
                     self.status = format!("Cache cleared for {name}.");
@@ -853,20 +865,55 @@ fn active(book: &Book, at: f32) -> (usize, Option<usize>) {
     (index, word)
 }
 
-fn round_button(label: &str, width: f32, accent: bool) -> Button<'_> {
-    let button = Button::new(
-        RichText::new(label)
-            .color(if accent { Color32::WHITE } else { TEXT_SOFT })
-            .size(13.0),
+fn round_button(label: &str, width: f32, color: Color32) -> Button<'_> {
+    Button::new(RichText::new(label).color(color).size(13.0))
+        .min_size(Vec2::new(width, 40.0))
+        .corner_radius(CornerRadius::same(8))
+        .truncate()
+}
+
+/// Recolors the buttons `add` adds. egui paints a button's background from
+/// `weak_bg_fill`, and `Button::fill()` overrides every state, so press and
+/// hover feedback has to come from the widget visuals.
+fn tone<T>(
+    ui: &mut egui::Ui,
+    rest: Color32,
+    hover: Color32,
+    press: Color32,
+    add: impl FnOnce(&mut egui::Ui) -> T,
+) -> T {
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        for (widget, fill) in [
+            (&mut visuals.widgets.inactive, rest),
+            (&mut visuals.widgets.hovered, hover),
+            (&mut visuals.widgets.active, press),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.bg_stroke = Stroke::NONE;
+        }
+        add(ui)
+    })
+    .inner
+}
+
+/// Transport buttons that sit next to the accent one: hairline at rest,
+/// filled on hover and press.
+fn secondary<T>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> T) -> T {
+    tone(
+        ui,
+        Color32::TRANSPARENT,
+        WIDGET_HOVER,
+        WIDGET_ACTIVE,
+        |ui| {
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, CONTROL_STROKE);
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+            visuals.widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+            add(ui)
+        },
     )
-    .min_size(Vec2::new(width, 40.0))
-    .corner_radius(CornerRadius::same(8))
-    .truncate();
-    if accent {
-        button.fill(ACCENT)
-    } else {
-        button
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -880,11 +927,17 @@ enum Glyph {
 fn glyph_button(ui: &mut egui::Ui, glyph: Glyph, color: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
     let painter = ui.painter_at(rect);
-    if response.hovered() {
-        painter.circle_filled(rect.center(), rect.height() * 0.5, WIDGET_HOVER);
+    let down = response.is_pointer_button_down_on();
+    if response.hovered() || down {
+        // Halo one size bigger than the glyph so the hit area is visible.
+        painter.circle_filled(
+            rect.center(),
+            rect.height() * 0.55,
+            if down { WIDGET_BG } else { WIDGET_ACTIVE },
+        );
     }
-    let stroke = Stroke::new(2.0, if response.hovered() { TEXT_SOFT } else { color });
-    let (c, r) = (rect.center(), rect.height() * 0.5);
+    let stroke = Stroke::new(2.5, if response.hovered() { TEXT_SOFT } else { color });
+    let (c, r) = (rect.center(), rect.height() * 0.62);
     match glyph {
         Glyph::ChevronLeft => {
             painter.line_segment(
@@ -951,6 +1004,27 @@ impl eframe::App for ReadAlong {
         }
         self.poll();
 
+        let width = ctx.viewport_rect().width();
+        if width != self.last_width {
+            self.last_width = width;
+            // A narrow window leaves the page too little room for both.
+            if width < 860.0 {
+                self.sidebar_open = false;
+            }
+        }
+        // Space is the play key; egui hands it to a focused widget instead.
+        if ctx.input(|i| i.key_pressed(egui::Key::Space))
+            && ctx.memory(|mem| mem.focused().is_none())
+        {
+            self.toggle();
+        }
+        if let Some(slide) = &mut self.hl_anim {
+            slide.3 = (slide.3 + ctx.input(|i| i.stable_dt) / 0.14).min(1.0);
+            if slide.3 < 1.0 {
+                ctx.request_repaint();
+            }
+        }
+
         if self.playing {
             if let Some(book) = &self.book {
                 let at_end = self.position() >= book.duration / self.speed - 0.01;
@@ -993,102 +1067,126 @@ impl eframe::App for ReadAlong {
                         });
                     });
                     ui.add_space(32.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Drop a PDF here, or paste its path below.")
-                                .color(MUTED)
-                                .size(12.0),
-                        );
-                    });
-                    ui.add_space(24.0);
                     ui.label(RichText::new("Library").color(MUTED).size(12.0).strong());
                     ui.add_space(8.0);
                     if self.library.is_empty() {
                         ui.label(RichText::new("No PDFs added yet").color(MUTED).size(13.0));
                     } else {
                         for pdf in self.library.clone() {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let row = ui.cursor().min;
-                                ui.add_space(4.0);
-                                let current = Path::new(&self.path) == pdf;
-                                if current {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            egui::pos2(row.x, row.y + 4.0),
-                                            Vec2::new(3.0, 18.0),
-                                        ),
-                                        1.5,
-                                        ACCENT,
-                                    );
-                                }
-                                let mut label = RichText::new(file_name(&pdf))
-                                    .color(if current { Color32::WHITE } else { TEXT_SOFT })
-                                    .size(13.0);
-                                if current {
-                                    label = label.strong();
-                                }
-                                let open = ui.add_sized(
-                                    Vec2::new(150.0, 26.0),
-                                    Button::new(label)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .truncate(),
-                                );
-                                if open.clicked() {
-                                    self.path = pdf.to_string_lossy().into_owned();
-                                    self.load();
-                                }
-                                open.on_hover_text(pdf.to_string_lossy());
-                                let info_pdf = pdf.canonicalize().unwrap_or_else(|_| pdf.clone());
-                                let menu = ui
-                                    .push_id(&pdf, |ui| {
-                                        ui.scope(|ui| {
-                                            let widgets = &mut ui.visuals_mut().widgets;
-                                            widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                                            widgets.inactive.bg_stroke =
-                                                Stroke::new(1.0, CONTROL_STROKE);
-                                            widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
-                                            widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
-                                            // The dots plus egui's button padding are wider than
-                                            // 26, so drop the padding to keep the box square.
-                                            ui.spacing_mut().button_padding = Vec2::ZERO;
-                                            let button = ui.add_sized(
-                                                Vec2::splat(26.0),
-                                                Button::new(
-                                                    RichText::new("⋯").size(16.0).color(MUTED),
-                                                )
-                                                .fill(Color32::TRANSPARENT)
-                                                .corner_radius(CornerRadius::same(8)),
+                            let current = Path::new(&self.path) == pdf;
+                            // Flat, full-width rows: only hover, press and the
+                            // current row get a fill.
+                            tone(
+                                ui,
+                                Color32::TRANSPARENT,
+                                WIDGET_ACTIVE,
+                                WIDGET_ACTIVE,
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let row = ui.cursor().min;
+                                        let width = ui.available_width() - 30.0;
+                                        if current {
+                                            // One fill behind the whole row: the
+                                            // buttons on it are transparent at rest.
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    row,
+                                                    Vec2::new(width + 30.0, 26.0),
+                                                ),
+                                                CornerRadius::same(8),
+                                                WIDGET_HOVER,
                                             );
-                                            egui::Popup::menu(&button).show(|ui| {
-                                                if ui.button("Info").clicked() {
-                                                    self.info = Some(info_pdf.clone());
-                                                    ui.close();
-                                                }
-                                                if ui.button("Delete audio…").clicked() {
-                                                    self.confirm_delete = Some(pdf.clone());
-                                                    ui.close();
-                                                }
-                                            });
-                                            button
-                                        })
-                                    })
-                                    .inner;
-                                menu.inner.on_hover_text("More options");
-                            });
+                                        }
+                                        let label = if current {
+                                            RichText::new(file_name(&pdf))
+                                                .color(Color32::WHITE)
+                                                .size(13.0)
+                                                .strong()
+                                        } else {
+                                            RichText::new(file_name(&pdf))
+                                                .color(TEXT_SOFT)
+                                                .size(13.0)
+                                        };
+                                        let open = ui.add_sized(
+                                            Vec2::new(width, 26.0),
+                                            Button::new(label)
+                                                // A grow atom after the label keeps it left-aligned
+                                                // inside the full-width row.
+                                                .right_text("")
+                                                .corner_radius(CornerRadius::same(8))
+                                                .truncate(),
+                                        );
+                                        if open.clicked() {
+                                            self.path = pdf.to_string_lossy().into_owned();
+                                            self.load();
+                                        }
+                                        open.on_hover_text(pdf.to_string_lossy());
+                                        let info_pdf =
+                                            pdf.canonicalize().unwrap_or_else(|_| pdf.clone());
+                                        let button = ui
+                                            .push_id(&pdf, |ui| {
+                                                tone(
+                                                    ui,
+                                                    Color32::TRANSPARENT,
+                                                    WIDGET_HOVER,
+                                                    WIDGET_ACTIVE,
+                                                    |ui| {
+                                                        // The dots plus egui's button padding are
+                                                        // wider than 26, so drop the padding to
+                                                        // keep the box square.
+                                                        ui.spacing_mut().button_padding =
+                                                            Vec2::ZERO;
+                                                        let button = ui.add_sized(
+                                                            Vec2::splat(26.0),
+                                                            Button::new(
+                                                                RichText::new("⋯")
+                                                                    .size(16.0)
+                                                                    .color(MUTED),
+                                                            )
+                                                            .corner_radius(CornerRadius::same(13)),
+                                                        );
+                                                        egui::Popup::menu(&button).show(|ui| {
+                                                            if ui.button("Info").clicked() {
+                                                                self.info = Some(info_pdf.clone());
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("Delete audio…").clicked()
+                                                            {
+                                                                self.confirm_delete =
+                                                                    Some(pdf.clone());
+                                                                ui.close();
+                                                            }
+                                                        });
+                                                        button
+                                                    },
+                                                )
+                                            })
+                                            .inner;
+                                        button.on_hover_text("More options");
+                                    });
+                                },
+                            );
                         }
                     }
 
                     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new(&self.status).color(MUTED).size(12.0));
-                        ui.add_space(8.0);
+                        // With a document open the transport strip carries
+                        // the status, so do not print it twice.
+                        if self.document.is_none() {
+                            ui.label(RichText::new(&self.status).color(MUTED).size(12.0));
+                            ui.add_space(8.0);
+                        }
                         ui.horizontal(|ui| {
-                            ui.add(
+                            // Leave room for the Load button: an infinite field
+                            // squeezes it until its label truncates.
+                            let field = ui.add(
                                 egui::TextEdit::singleline(&mut self.path)
-                                    .hint_text("PDF path")
-                                    .desired_width(190.0),
+                                    .hint_text("Paste a PDF path")
+                                    .desired_width(ui.available_width() - 56.0),
                             );
+                            field.on_hover_text(Path::new(&self.path).display().to_string());
                             if ui
                                 .add(
                                     Button::new("Load")
@@ -1100,7 +1198,6 @@ impl eframe::App for ReadAlong {
                                 self.load();
                             }
                         });
-                        ui.label(RichText::new("PDF path").color(MUTED).size(12.0).strong());
                     });
                 });
         }
@@ -1142,9 +1239,10 @@ impl eframe::App for ReadAlong {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(12.0);
-                                if glyph_button(ui, Glyph::Close, MUTED)
-                                    .on_hover_text("Close document")
-                                    .clicked()
+                                if self.document.is_some()
+                                    && glyph_button(ui, Glyph::Close, MUTED)
+                                        .on_hover_text("Close document")
+                                        .clicked()
                                 {
                                     self.close_document();
                                 }
@@ -1176,6 +1274,126 @@ impl eframe::App for ReadAlong {
                 );
                 let word_fill =
                     Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
+                let duration = self
+                    .book
+                    .as_ref()
+                    .map(|b| b.duration / self.speed)
+                    .unwrap_or(1.0);
+                let status = self.status.clone();
+
+                // An opaque strip below the page. A floating translucent
+                // panel let the PDF text ghost through the controls, and egui
+                // has no backdrop blur. Absent until a document is open: with
+                // nothing to control it was dead weight over the page.
+                if has_document {
+                    egui::Panel::bottom("transport")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(
+                            Frame::new()
+                                .fill(BG)
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .stroke(Stroke::new(1.0, CONTROL_STROKE)),
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                // Until synthesis finishes there is nothing to seek.
+                                ui.add_enabled_ui(self.book.is_some(), |ui| {
+                                    if secondary(ui, |ui| {
+                                        ui.add(round_button("Prev", 46.0, TEXT_SOFT)).clicked()
+                                    }) {
+                                        self.skip(-1);
+                                    }
+                                    let label = if self.playing { "Pause" } else { "Play" };
+                                    if tone(ui, ACCENT, ACCENT_HOVER, ACCENT_PRESS, |ui| {
+                                        ui.add(round_button(label, 56.0, Color32::WHITE)).clicked()
+                                    }) {
+                                        self.toggle();
+                                    }
+                                    if secondary(ui, |ui| {
+                                        ui.add(round_button("Next", 46.0, TEXT_SOFT)).clicked()
+                                    }) {
+                                        self.skip(1);
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.scope(|ui| {
+                                        // The filled part of the rail uses the selection colour,
+                                        // the rest `inactive.bg_fill`.
+                                        ui.visuals_mut().selection.bg_fill = ACCENT;
+                                        ui.visuals_mut().widgets.inactive.bg_fill = WIDGET_BG;
+                                        let slider =
+                                            egui::Slider::new(&mut position, 0.0..=duration)
+                                                .show_value(false)
+                                                .trailing_fill(true);
+                                        let width =
+                                            (ui.available_width() - 430.0).clamp(120.0, 260.0);
+                                        if ui.add_sized(Vec2::new(width, 20.0), slider).changed() {
+                                            self.start_at(book_time(position, self.speed));
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} / {}",
+                                            format_time(position),
+                                            format_time(duration)
+                                        ))
+                                        .color(TEXT_SOFT)
+                                        .size(12.0),
+                                    );
+                                    ui.add_space(4.0);
+                                    tone(
+                                        ui,
+                                        Color32::TRANSPARENT,
+                                        WIDGET_HOVER,
+                                        WIDGET_ACTIVE,
+                                        |ui| {
+                                            for &rate in SPEEDS.iter() {
+                                                let selected = (rate - self.speed).abs() < 0.01;
+                                                let name = if rate == 1.0 {
+                                                    "1x".to_string()
+                                                } else {
+                                                    format!("{rate}x")
+                                                };
+                                                let text = if selected {
+                                                    RichText::new(name)
+                                                        .color(Color32::WHITE)
+                                                        .size(12.0)
+                                                        .strong()
+                                                } else {
+                                                    RichText::new(name).color(MUTED).size(12.0)
+                                                };
+                                                let button = Button::new(text)
+                                                    .min_size(Vec2::new(34.0, 26.0))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .truncate();
+                                                let clicked = if selected {
+                                                    tone(
+                                                        ui,
+                                                        ACCENT,
+                                                        ACCENT_HOVER,
+                                                        ACCENT_PRESS,
+                                                        |ui| ui.add(button).clicked(),
+                                                    )
+                                                } else {
+                                                    ui.add(button).clicked()
+                                                };
+                                                if clicked {
+                                                    self.set_speed(rate);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                // Feedback belongs next to the control it describes.
+                                if ui.available_width() > 240.0 {
+                                    ui.add_space(12.0);
+                                    ui.label(RichText::new(status).color(MUTED).size(12.0));
+                                }
+                            });
+                        });
+                }
+
                 let mut seek = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if !has_document {
@@ -1265,16 +1483,43 @@ impl eframe::App for ReadAlong {
                                         None => box_rect,
                                     });
                                 }
+                                let mut word_target: Option<egui::Rect> = None;
                                 for b in word_boxes.iter().filter(|b| b.page == page_index) {
                                     let box_rect = pdf::screen_box(page, *b, rect);
+                                    word_target = Some(match word_target {
+                                        Some(acc) => acc.union(box_rect),
+                                        None => box_rect,
+                                    });
+                                }
+                                if let Some(target) = word_target {
+                                    // The marker slides to each new word; a
+                                    // word that arrives mid-slide takes over
+                                    // from where the marker currently is.
+                                    let shown = match self.hl_anim {
+                                        Some((page_of, from, to, progress))
+                                            if page_of == page_index =>
+                                        {
+                                            let shown =
+                                                from.lerp_towards(&to, progress * (2.0 - progress));
+                                            if to != target {
+                                                self.hl_anim =
+                                                    Some((page_index, shown, target, 0.0));
+                                            }
+                                            shown
+                                        }
+                                        _ => {
+                                            self.hl_anim = Some((page_index, target, target, 1.0));
+                                            target
+                                        }
+                                    };
                                     painter.rect_filled(
-                                        box_rect.expand2(Vec2::new(3.0, 2.0)),
+                                        shown.expand2(Vec2::new(3.0, 2.0)),
                                         3.0,
                                         word_fill,
                                     );
                                     highlighted = Some(match highlighted {
-                                        Some(acc) => acc.union(box_rect),
-                                        None => box_rect,
+                                        Some(acc) => acc.union(shown),
+                                        None => shown,
                                     });
                                 }
                                 if let (Some(clip), Some((_, ink_texture))) =
@@ -1300,104 +1545,17 @@ impl eframe::App for ReadAlong {
                         }
                         self.last_scrolled = Some(current_sentence);
                     }
+                    let step = ui.available_rect_before_wrap().height() * 0.8;
+                    if ui.input(|i| i.key_pressed(egui::Key::PageDown)) {
+                        ui.scroll_with_delta(Vec2::Y * step);
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::PageUp)) {
+                        ui.scroll_with_delta(Vec2::Y * -step);
+                    }
                 });
                 if let Some(at) = seek {
                     self.start_at(at);
                 }
-
-                let ctx = ui.ctx();
-                let duration = self
-                    .book
-                    .as_ref()
-                    .map(|b| b.duration / self.speed)
-                    .unwrap_or(1.0);
-                egui::Window::new("playback-controls")
-                    .title_bar(false)
-                    .resizable(false)
-                    .collapsible(false)
-                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
-                    .frame(
-                        Frame::new()
-                            .fill(CONTROL_BG)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .stroke(Stroke::new(1.0, CONTROL_STROKE)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.scope(|ui| {
-                                let widgets = &mut ui.visuals_mut().widgets;
-                                widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                                widgets.inactive.bg_stroke = Stroke::new(1.0, CONTROL_STROKE);
-                                widgets.hovered.bg_fill = WIDGET_HOVER;
-                                widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
-                                widgets.active.bg_fill = WIDGET_ACTIVE;
-                                widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
-                                if ui.add(round_button("Prev", 46.0, false)).clicked() {
-                                    self.skip(-1);
-                                }
-                                let label = if self.playing { "Pause" } else { "Play" };
-                                if ui.add(round_button(label, 56.0, true)).clicked() {
-                                    self.toggle();
-                                }
-                                if ui.add(round_button("Next", 46.0, false)).clicked() {
-                                    self.skip(1);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.scope(|ui| {
-                                // Darker rail so the neutral trailing fill reads as progress.
-                                ui.visuals_mut().widgets.inactive.bg_fill = WIDGET_BG;
-                                let slider = egui::Slider::new(&mut position, 0.0..=duration)
-                                    .show_value(false)
-                                    .trailing_fill(true);
-                                if ui.add_sized(Vec2::new(260.0, 20.0), slider).changed() {
-                                    self.start_at(book_time(position, self.speed));
-                                }
-                            });
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {}",
-                                    format_time(position),
-                                    format_time(duration)
-                                ))
-                                .color(TEXT_SOFT)
-                                .size(12.0),
-                            );
-                            ui.add_space(4.0);
-                            ui.scope(|ui| {
-                                // Speed selector as text: accent marks the active
-                                // rate, hairline hover instead of resting pills.
-                                let widgets = &mut ui.visuals_mut().widgets;
-                                widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                                widgets.inactive.bg_stroke = Stroke::NONE;
-                                widgets.hovered.bg_fill = WIDGET_HOVER;
-                                widgets.hovered.bg_stroke = Stroke::NONE;
-                                widgets.active.bg_fill = WIDGET_HOVER;
-                                widgets.active.bg_stroke = Stroke::NONE;
-                                for &rate in SPEEDS.iter() {
-                                    let selected = (rate - self.speed).abs() < 0.01;
-                                    let label = if rate == 1.0 {
-                                        "1x".to_string()
-                                    } else {
-                                        format!("{rate}x")
-                                    };
-                                    let text = if selected {
-                                        RichText::new(label).color(ACCENT).size(12.0).strong()
-                                    } else {
-                                        RichText::new(label).color(MUTED).size(12.0)
-                                    };
-                                    let button = Button::new(text)
-                                        .min_size(Vec2::new(34.0, 26.0))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .truncate();
-                                    if ui.add(button).clicked() {
-                                        self.set_speed(rate);
-                                    }
-                                }
-                            });
-                        });
-                    });
             });
 
         self.delete_dialog(ui.ctx());
@@ -1412,6 +1570,8 @@ impl ReadAlong {
         };
         let bytes = voice::cache_info(&pdf).bytes;
         let mut close = false;
+        // Stable id: a fresh id each frame restarts the modal, which also
+        // breaks closing it by clicking the backdrop.
         let response = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
             ui.add_space(6.0);
             ui.label(RichText::new("Delete cached audio?").strong().size(15.0));
@@ -1430,9 +1590,16 @@ impl ReadAlong {
                 if ui.button("Cancel").clicked() {
                     close = true;
                 }
-                let danger = ui.add(
-                    Button::new(RichText::new("Delete audio").color(Color32::WHITE))
-                        .fill(Color32::from_rgb(150, 52, 56)),
+                let danger = tone(
+                    ui,
+                    Color32::from_rgb(150, 52, 56),
+                    Color32::from_rgb(178, 66, 70),
+                    Color32::from_rgb(122, 40, 44),
+                    |ui| {
+                        ui.add(Button::new(
+                            RichText::new("Delete audio").color(Color32::WHITE),
+                        ))
+                    },
                 );
                 if danger.clicked() {
                     self.clear_cache(&pdf);
