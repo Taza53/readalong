@@ -560,7 +560,9 @@ fn synthesize_chunk(
             // A merged stream has no silent gap between sentences: start each
             // sentence at its first aligned word and make that word relative.
             let offset = if group.len() > 1 {
-                sentence_words.first().map_or(0.0, |word| word.start.max(0.0))
+                sentence_words
+                    .first()
+                    .map_or(0.0, |word| word.start.max(0.0))
             } else {
                 0.0
             };
@@ -853,6 +855,81 @@ pub fn clear_cache(pdf: &Path) -> Result<()> {
     clear_cache_in(&cache_dir(), pdf)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CacheInfo {
+    pub dir: PathBuf,
+    pub bytes: u64,
+    pub added: Option<std::time::SystemTime>,
+}
+
+pub fn cache_info(pdf: &Path) -> CacheInfo {
+    cache_info_in(&cache_dir(), pdf)
+}
+
+fn cache_info_in(root: &Path, pdf: &Path) -> CacheInfo {
+    let dir = root.join(format!("{:016x}", hash_str(&pdf_id(pdf))));
+    let mut info = CacheInfo {
+        dir,
+        ..Default::default()
+    };
+    let Ok(entries) = fs::read_dir(&info.dir) else {
+        return info;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        info.bytes += meta.len();
+        if entry.path().extension().is_some_and(|ext| ext == "wav") {
+            let modified = meta.modified().ok();
+            if modified > info.added {
+                info.added = modified;
+            }
+        }
+    }
+    info
+}
+
+pub fn save_timing(pdf: &Path, timing: crate::webgpu_tts::Timing) -> Result<()> {
+    save_timing_in(&cache_dir(), pdf, timing)
+}
+
+fn save_timing_in(root: &Path, pdf: &Path, timing: crate::webgpu_tts::Timing) -> Result<()> {
+    let dir = root.join(format!("{:016x}", hash_str(&pdf_id(pdf))));
+    fs::create_dir_all(&dir)?;
+    let json = serde_json::json!({
+        "encode_ns": timing.encode_ns,
+        "decode_ns": timing.decode_ns,
+        "last_encode_ns": timing.last_encode_ns,
+        "last_decode_ns": timing.last_decode_ns,
+        "encode_calls": timing.encode_calls,
+        "decode_calls": timing.decode_calls,
+        "audio_seconds": timing.audio_seconds,
+    });
+    fs::write(dir.join("latest.stats"), json.to_string())?;
+    Ok(())
+}
+
+pub fn load_timing(pdf: &Path) -> Option<crate::webgpu_tts::Timing> {
+    load_timing_in(&cache_dir(), pdf)
+}
+
+fn load_timing_in(root: &Path, pdf: &Path) -> Option<crate::webgpu_tts::Timing> {
+    let dir = root.join(format!("{:016x}", hash_str(&pdf_id(pdf))));
+    let text = fs::read_to_string(dir.join("latest.stats")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(crate::webgpu_tts::Timing {
+        encode_ns: value.get("encode_ns")?.as_u64()?,
+        decode_ns: value.get("decode_ns")?.as_u64()?,
+        last_encode_ns: value.get("last_encode_ns")?.as_u64()?,
+        last_decode_ns: value.get("last_decode_ns")?.as_u64()?,
+        encode_calls: value.get("encode_calls")?.as_u64()?,
+        decode_calls: value.get("decode_calls")?.as_u64()?,
+        audio_seconds: value.get("audio_seconds")?.as_f64()?,
+    })
+}
+
 fn clear_cache_in(root: &Path, pdf: &Path) -> Result<()> {
     let dir = root.join(format!("{:016x}", hash_str(&pdf_id(pdf))));
     if dir.is_dir() {
@@ -1060,6 +1137,19 @@ fn fill(words: &mut [TimedWord], from: f32, to: f32) {
 mod tests {
     use super::*;
 
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
     #[test]
     fn decode_groups_pair_short_sentences_and_keep_long_ones_separate() {
         assert_eq!(
@@ -1068,7 +1158,70 @@ mod tests {
         );
         assert_eq!(decode_groups(&[80, 80, 30], 130), vec![vec![0, 1, 2]]);
         assert_eq!(decode_groups(&[200, 30], 130), vec![vec![0], vec![1]]);
-        assert_eq!(decode_groups(&[60, 60, 60], 1), vec![vec![0], vec![1], vec![2]]);
+        assert_eq!(
+            decode_groups(&[60, 60, 60], 1),
+            vec![vec![0], vec![1], vec![2]]
+        );
+    }
+
+    #[test]
+    fn cache_info_sums_files_and_uses_newest_wav() {
+        let root = temp_root("cache-info");
+        let pdf = Path::new("/tmp/book.pdf");
+        let dir = root.join(format!("{:016x}", hash_str(&pdf_id(pdf))));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.wav"), [0u8; 100]).unwrap();
+        fs::write(dir.join("a.timings"), [0u8; 20]).unwrap();
+        let now = std::time::SystemTime::now();
+        let newer = dir.join("b-1.50.wav");
+        fs::write(&newer, [0u8; 50]).unwrap();
+        let old = dir.join("old.wav");
+        fs::write(&old, [0u8; 10]).unwrap();
+        // Explicit mtimes keep this deterministic even on coarse filesystems.
+        fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(now))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(now - Duration::from_secs(120)))
+            .unwrap();
+
+        let info = cache_info_in(&root, pdf);
+        assert_eq!(info.dir, dir);
+        assert_eq!(info.bytes, 180);
+        assert!(info
+            .added
+            .is_some_and(|t| t >= now - Duration::from_secs(1)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timing_stats_round_trip() {
+        let root = temp_root("timing-stats");
+        let pdf = Path::new("/tmp/book.pdf");
+        assert!(load_timing_in(&root, pdf).is_none());
+        let timing = crate::webgpu_tts::Timing {
+            encode_ns: 12,
+            decode_ns: 34,
+            last_encode_ns: 5,
+            last_decode_ns: 6,
+            encode_calls: 2,
+            decode_calls: 1,
+            audio_seconds: 1.5,
+        };
+        save_timing_in(&root, pdf, timing).unwrap();
+        let loaded = load_timing_in(&root, pdf).unwrap();
+        assert_eq!(loaded.encode_ns, 12);
+        assert_eq!(loaded.decode_ns, 34);
+        assert_eq!(loaded.encode_calls, 2);
+        assert_eq!(loaded.decode_calls, 1);
+        assert_eq!(loaded.audio_seconds, 1.5);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn iv(start: f32, end: f32, text: &str) -> AlignmentInterval {

@@ -7,8 +7,8 @@ mod webgpu_tts;
 
 use eframe::egui;
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2,
-    Visuals,
+    Align, Align2, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke,
+    Vec2, Visuals,
 };
 use pdf::{CharBox, PdfBook, Pdfium};
 use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, MixerDeviceSink, Player};
@@ -80,6 +80,34 @@ fn format_time(seconds: f32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn ago(time: std::time::SystemTime) -> String {
+    let secs = time.elapsed().unwrap_or_default().as_secs();
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        format!("{} min ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} h ago", secs / 3600)
+    } else {
+        format!("{} d ago", secs / 86_400)
+    }
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -118,6 +146,10 @@ struct ReadAlong {
     sidebar_open: bool,
     speed: f32,
     library: Vec<PathBuf>,
+    confirm_delete: Option<PathBuf>,
+    info: Option<PathBuf>,
+    timings: HashMap<PathBuf, webgpu_tts::Timing>,
+    synth: Option<(PathBuf, webgpu_tts::Timing)>,
 }
 
 impl ReadAlong {
@@ -177,6 +209,10 @@ impl ReadAlong {
             sidebar_open: true,
             speed: 1.0,
             library: load_library(),
+            confirm_delete: None,
+            info: None,
+            timings: HashMap::new(),
+            synth: None,
         };
         if !app.path.is_empty() {
             app.load();
@@ -240,6 +276,7 @@ impl ReadAlong {
         }
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
+        self.synth = Some((path.clone(), webgpu_tts::timing()));
         std::thread::spawn(move || {
             let result = voice::prepare(&path, &sentences, |event| match event {
                 voice::PrepareEvent::Progress { done, total } => {
@@ -324,9 +361,12 @@ impl ReadAlong {
     }
 
     fn poll(&mut self) {
+        let Some((pdf, base)) = self.synth.clone() else {
+            return;
+        };
         let messages: Vec<PrepareMsg> = match &self.receiver {
             Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
-            None => return,
+            None => Vec::new(),
         };
         for msg in messages {
             match msg {
@@ -392,6 +432,14 @@ impl ReadAlong {
                     self.receiver = None;
                 }
             }
+        }
+        let timing = webgpu_tts::timing().since(base);
+        self.timings.insert(pdf.clone(), timing);
+        if self.receiver.is_none() {
+            if let Err(e) = voice::save_timing(&pdf, timing) {
+                eprintln!("Could not save synthesis timings: {e:#}");
+            }
+            self.synth = None;
         }
     }
 
@@ -518,6 +566,7 @@ impl ReadAlong {
         let name = file_name(pdf);
         match voice::clear_cache(pdf) {
             Ok(()) => {
+                self.timings.remove(pdf);
                 if Path::new(&self.path) == pdf {
                     self.stop();
                     self.book = None;
@@ -959,6 +1008,7 @@ impl eframe::App for ReadAlong {
                     } else {
                         for pdf in self.library.clone() {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
                                 let row = ui.cursor().min;
                                 ui.add_space(4.0);
                                 let current = Path::new(&self.path) == pdf;
@@ -989,30 +1039,42 @@ impl eframe::App for ReadAlong {
                                     self.load();
                                 }
                                 open.on_hover_text(pdf.to_string_lossy());
-                                let clear = ui
-                                    .scope(|ui| {
-                                        let widgets = &mut ui.visuals_mut().widgets;
-                                        widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                                        widgets.inactive.bg_stroke =
-                                            Stroke::new(1.0, CONTROL_STROKE);
-                                        widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
-                                        widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
-                                        ui.add_sized(
-                                            Vec2::new(84.0, 26.0),
-                                            Button::new(
-                                                RichText::new("Delete audio")
-                                                    .color(MUTED)
-                                                    .size(11.0),
-                                            )
-                                            .corner_radius(CornerRadius::same(6))
-                                            .truncate(),
-                                        )
+                                let info_pdf = pdf.canonicalize().unwrap_or_else(|_| pdf.clone());
+                                let menu = ui
+                                    .push_id(&pdf, |ui| {
+                                        ui.scope(|ui| {
+                                            let widgets = &mut ui.visuals_mut().widgets;
+                                            widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                            widgets.inactive.bg_stroke =
+                                                Stroke::new(1.0, CONTROL_STROKE);
+                                            widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+                                            widgets.active.bg_stroke = Stroke::new(1.0, TEXT_SOFT);
+                                            // The dots plus egui's button padding are wider than
+                                            // 26, so drop the padding to keep the box square.
+                                            ui.spacing_mut().button_padding = Vec2::ZERO;
+                                            let button = ui.add_sized(
+                                                Vec2::splat(26.0),
+                                                Button::new(
+                                                    RichText::new("⋯").size(16.0).color(MUTED),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            );
+                                            egui::Popup::menu(&button).show(|ui| {
+                                                if ui.button("Info").clicked() {
+                                                    self.info = Some(info_pdf.clone());
+                                                    ui.close();
+                                                }
+                                                if ui.button("Delete audio…").clicked() {
+                                                    self.confirm_delete = Some(pdf.clone());
+                                                    ui.close();
+                                                }
+                                            });
+                                            button
+                                        })
                                     })
                                     .inner;
-                                if clear.clicked() {
-                                    self.clear_cache(&pdf);
-                                }
-                                clear.on_hover_text("Delete cached audio for this PDF");
+                                menu.inner.on_hover_text("More options");
                             });
                         }
                     }
@@ -1337,6 +1399,141 @@ impl eframe::App for ReadAlong {
                         });
                     });
             });
+
+        self.delete_dialog(ui.ctx());
+        self.info_dialog(ui.ctx());
+    }
+}
+
+impl ReadAlong {
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pdf) = self.confirm_delete.clone() else {
+            return;
+        };
+        let bytes = voice::cache_info(&pdf).bytes;
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Delete cached audio?").strong().size(15.0));
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} — {} of cached audio will be removed.",
+                    file_name(&pdf),
+                    human_bytes(bytes)
+                ))
+                .color(MUTED)
+                .size(12.0),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                let danger = ui.add(
+                    Button::new(RichText::new("Delete audio").color(Color32::WHITE))
+                        .fill(Color32::from_rgb(150, 52, 56)),
+                );
+                if danger.clicked() {
+                    self.clear_cache(&pdf);
+                    close = true;
+                }
+            });
+        });
+        if close || response.should_close() {
+            self.confirm_delete = None;
+        }
+    }
+
+    fn info_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pdf) = self.info.clone() else {
+            return;
+        };
+        let cache = voice::cache_info(&pdf);
+        let timing = self
+            .timings
+            .get(&pdf)
+            .copied()
+            .or_else(|| voice::load_timing(&pdf));
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("cache-info")).show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Audio info").strong().size(15.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if glyph_button(ui, Glyph::Close, MUTED).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            egui::Grid::new("cache-info-grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Folder").color(MUTED).size(12.0));
+                    ui.add(
+                        Label::new(
+                            RichText::new(cache.dir.display().to_string())
+                                .monospace()
+                                .size(11.0),
+                        )
+                        .selectable(true),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("Cache size").color(MUTED).size(12.0));
+                    ui.label(human_bytes(cache.bytes));
+                    ui.end_row();
+                    ui.label(RichText::new("Added").color(MUTED).size(12.0));
+                    ui.label(
+                        cache
+                            .added
+                            .map(ago)
+                            .unwrap_or_else(|| "not synthesized yet".into()),
+                    );
+                    ui.end_row();
+                });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            if !webgpu_tts::enabled() {
+                ui.label(RichText::new("WebGPU timings only").color(MUTED).size(12.0));
+            } else if let Some(t) = timing.filter(|t| t.decode_calls > 0) {
+                let ms = |ns: u64| ns as f64 / 1e6;
+                egui::Grid::new("timing-grid")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Encode").color(MUTED).size(12.0));
+                        ui.label(format!(
+                            "last {:.1} ms · avg {:.1} ms/call",
+                            ms(t.last_encode_ns),
+                            ms(t.encode_ns) / t.encode_calls as f64
+                        ));
+                        ui.end_row();
+                        ui.label(RichText::new("Decode").color(MUTED).size(12.0));
+                        ui.label(format!(
+                            "last {:.1} ms · avg {:.1} ms/call · {:.1}× realtime",
+                            ms(t.last_decode_ns),
+                            ms(t.decode_ns) / t.decode_calls as f64,
+                            t.audio_seconds / (t.decode_ns as f64 / 1e9)
+                        ));
+                        ui.end_row();
+                        ui.label(RichText::new("Audio").color(MUTED).size(12.0));
+                        ui.label(format_time(t.audio_seconds as f32));
+                        ui.end_row();
+                    });
+            } else {
+                ui.label(
+                    RichText::new("No synthesis timings yet")
+                        .color(MUTED)
+                        .size(12.0),
+                );
+            }
+        });
+        if close || response.should_close() {
+            self.info = None;
+        }
     }
 }
 

@@ -47,6 +47,24 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| value == "1")
 }
 
+/// Benchmark-only overrides: `READALONG_ENCODERS` sessions, each with
+/// `READALONG_ENC_INTRA` ORT intra-op threads. Unset in normal use.
+fn encoder_count() -> usize {
+    std::env::var("READALONG_ENCODERS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or(ENCODERS)
+}
+
+fn encoder_intra() -> usize {
+    std::env::var("READALONG_ENC_INTRA")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or_else(|| cpu_threads().min(physical_cores()))
+}
+
 static ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DECODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FILTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -54,6 +72,48 @@ static ENCODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static DECODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FILTER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AUDIO_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_DECODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy, Default)]
+pub struct Timing {
+    pub encode_ns: u64,
+    pub decode_ns: u64,
+    pub last_encode_ns: u64,
+    pub last_decode_ns: u64,
+    pub encode_calls: u64,
+    pub decode_calls: u64,
+    pub audio_seconds: f64,
+}
+
+/// Process-wide synthesis counters, read by the UI while a book is loading.
+pub fn timing() -> Timing {
+    use std::sync::atomic::Ordering::Relaxed;
+    Timing {
+        encode_ns: ENCODE_NS.load(Relaxed),
+        decode_ns: DECODE_NS.load(Relaxed),
+        last_encode_ns: LAST_ENCODE_NS.load(Relaxed),
+        last_decode_ns: LAST_DECODE_NS.load(Relaxed),
+        encode_calls: ENCODE_CALLS.load(Relaxed),
+        decode_calls: DECODE_CALLS.load(Relaxed),
+        audio_seconds: AUDIO_SAMPLES.load(Relaxed) as f64 / SAMPLE_RATE as f64,
+    }
+}
+
+impl Timing {
+    /// Turn process-wide counters into the work done since a book started.
+    pub fn since(&self, base: Self) -> Self {
+        Self {
+            encode_ns: self.encode_ns.saturating_sub(base.encode_ns),
+            decode_ns: self.decode_ns.saturating_sub(base.decode_ns),
+            last_encode_ns: self.last_encode_ns,
+            last_decode_ns: self.last_decode_ns,
+            encode_calls: self.encode_calls.saturating_sub(base.encode_calls),
+            decode_calls: self.decode_calls.saturating_sub(base.decode_calls),
+            audio_seconds: (self.audio_seconds - base.audio_seconds).max(0.0),
+        }
+    }
+}
 
 fn record(
     stage: &std::sync::atomic::AtomicU64,
@@ -306,9 +366,10 @@ impl Kokoro {
         // versus 55.6 at 32 threads each, and the decoder needs only 1-5 chunks/s,
         // so extra sessions buy nothing while adding ~110 MB and ~10 threads each.
         let logical = cpu_threads();
-        let enc_intra = logical.min(physical_cores());
-        let mut encoders = Vec::with_capacity(ENCODERS);
-        for _ in 0..ENCODERS {
+        let enc_intra = encoder_intra();
+        let count = encoder_count();
+        let mut encoders = Vec::with_capacity(count);
+        for _ in 0..count {
             encoders.push(create_session(env, &encoder_model, false, enc_intra)?);
         }
         let mut decoder = match create_session(env, &decoder_model, true, logical) {
@@ -350,6 +411,10 @@ impl Kokoro {
                     let result = encode(&mut encoder, &request);
                     if result.is_ok() {
                         record(&ENCODE_NS, &ENCODE_CALLS, started);
+                        LAST_ENCODE_NS.store(
+                            started.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                     }
                     if results.send((seq, result)).is_err() {
                         break;
@@ -402,6 +467,10 @@ impl Kokoro {
                 use std::sync::atomic::Ordering::Relaxed;
                 AUDIO_SAMPLES.fetch_add(samples.len() as u64, Relaxed);
                 record(&DECODE_NS, &DECODE_CALLS, started);
+                LAST_DECODE_NS.store(
+                    started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if env_flag("READALONG_TIMING") {
                     eprintln!(
                         "decode ms={:.3} tokens={} samples={} t={}",
@@ -456,7 +525,7 @@ impl Kokoro {
         if items.is_empty() {
             return Ok(out);
         }
-        let prefetch = ENCODERS.min(items.len());
+        let prefetch = encoder_count().min(items.len());
         let mut pending = BTreeMap::new();
         let mut next_seq = 0;
         for (i, item) in items.iter().take(prefetch).enumerate() {
@@ -493,8 +562,7 @@ mod tests {
     #[ignore]
     fn decode_cost_by_token_count() {
         let dir = crate::voice::model_dir().join("kokoro-v1_0-onnx");
-        let mut kokoro =
-            super::Kokoro::load(&dir).unwrap_or_else(|error| panic!("{error:#}"));
+        let mut kokoro = super::Kokoro::load(&dir).unwrap_or_else(|error| panic!("{error:#}"));
         let sizes = std::env::var("READALONG_SIZES")
             .map(|list| {
                 list.split(',')
@@ -552,10 +620,7 @@ mod tests {
             let started = std::time::Instant::now();
             let samples = kokoro.decode_encoded(&encoded, style).unwrap();
             let loud = samples.iter().position(|s| s.abs() > 0.02);
-            let last = samples
-                .iter()
-                .rposition(|s| s.abs() > 0.02)
-                .unwrap_or(0);
+            let last = samples.iter().rposition(|s| s.abs() > 0.02).unwrap_or(0);
             eprintln!(
                 "real {} style {} -> {:?} for {:.2} s audio, first loud {:.2} s, last loud {:.2} s",
                 real,
