@@ -10,7 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -777,7 +777,7 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
     fs::create_dir_all(dir)?;
     let (wav, timings) = cache_files(dir, cache_key(pdf, sentences));
     write_wav(&wav, &book.samples, book.sample_rate)?;
-    let mut file = File::create(timings)?;
+    let mut file = BufWriter::new(File::create(timings)?);
     writeln!(
         file,
         "2 {} {} {}",
@@ -801,6 +801,7 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
             )?;
         }
     }
+    file.flush()?;
     Ok(())
 }
 
@@ -932,7 +933,7 @@ fn clear_cache_in(root: &Path, pdf: &Path) -> Result<()> {
 
 fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     let data_size: u32 = (samples.len() * 2).try_into()?;
-    let mut file = File::create(path)?;
+    let mut file = BufWriter::new(File::create(path)?);
     file.write_all(b"RIFF")?;
     file.write_all(&(36 + data_size).to_le_bytes())?;
     file.write_all(b"WAVEfmt ")?;
@@ -949,6 +950,7 @@ fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
         let value = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
         file.write_all(&value.to_le_bytes())?;
     }
+    file.flush()?;
     Ok(())
 }
 
