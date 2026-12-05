@@ -31,8 +31,15 @@ fn main() -> anyhow::Result<()> {
         _ => "webgpu",
     };
     let started = Instant::now();
-    let book = voice::prepare(Path::new("bench-corpus"), &sentences, |_| {})?;
+    // prepare() keeps no audio: it hands each group over as an event.
+    let mut samples: Vec<f32> = Vec::new();
+    let mut book = voice::prepare(Path::new("bench-corpus"), &sentences, |event| {
+        if let voice::PrepareEvent::Chunk { book, .. } = event {
+            samples.extend_from_slice(&book.samples);
+        }
+    })?;
     let wall = started.elapsed().as_secs_f64();
+    book.samples = samples;
 
     let mut nan = 0usize;
     let mut inf = 0usize;

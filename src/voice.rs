@@ -399,13 +399,15 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     })
 }
 
+/// Merges a chunk into the document summary. The audio itself is handed over per
+/// group as `PrepareEvent::Chunk`; keeping a second copy of the whole document's
+/// samples here would cost gigabytes for a long PDF and nothing reads it.
 fn append_chunk(book: &mut Book, chunk: Book) {
-    if book.samples.is_empty() {
+    if book.duration == 0.0 {
         book.sample_rate = chunk.sample_rate;
     }
     book.duration += chunk.duration;
     book.sentences.extend(chunk.sentences);
-    book.samples.extend_from_slice(&chunk.samples);
     book.cached &= chunk.cached;
 }
 
@@ -1441,7 +1443,6 @@ mod tests {
         assert_eq!(combined.sentences.len(), 2);
         assert_eq!(combined.sentences[1].start, 0.5);
         assert_eq!(combined.duration, 1.0);
-        assert_eq!(combined.samples.len(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 

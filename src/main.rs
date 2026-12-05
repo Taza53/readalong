@@ -2232,6 +2232,15 @@ mod smoke {
             book.duration,
             book.sentences.len()
         );
+        assert!(
+            book.duration > 1.0,
+            "prepared audio is {:#?}s",
+            book.duration
+        );
+        assert!(
+            book.sentences.iter().map(|s| s.words.len()).sum::<usize>() > 0,
+            "no word timings"
+        );
         for sentence in &book.sentences {
             println!("{}", sentence.text);
             println!(
