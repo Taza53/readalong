@@ -11,12 +11,14 @@ use egui::{
     Visuals,
 };
 use pdf::{CharBox, PdfBook, Pdfium};
-use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, MixerDeviceSink, Player};
-use std::collections::HashMap;
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rubberband::{Options, Stretcher};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
 use voice::{Book, TimedSentence};
@@ -117,6 +119,143 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+const STRETCH_BLOCK: usize = 8_192;
+
+/// A rodio source that changes tempo without changing pitch. Input chunks are
+/// shared with the app, so seeking and speed changes never copy the track.
+struct StretchSource {
+    samples: Arc<Vec<f32>>,
+    rate: u32,
+    cursor: usize,
+    speed: f32,
+    stretcher: Option<Stretcher>,
+    out: VecDeque<f32>,
+    input_done: bool,
+    output_done: bool,
+    /// Polls with no output after the final block; ends the stream if stuck.
+    stalled: usize,
+    delay_left: usize,
+}
+
+impl StretchSource {
+    fn new(samples: Arc<Vec<f32>>, rate: u32, speed: f32, start: usize) -> Self {
+        let mut source = Self {
+            samples,
+            rate,
+            cursor: start,
+            speed,
+            stretcher: None,
+            out: VecDeque::new(),
+            input_done: false,
+            output_done: false,
+            stalled: 0,
+            delay_left: 0,
+        };
+        if (speed - 1.0).abs() >= 0.01 && source.cursor < source.samples.len() {
+            let mut stretcher =
+                Stretcher::new(rate, 1, Options::PROCESS_REALTIME, 1.0 / speed as f64, 1.0);
+            stretcher.set_max_process_size(STRETCH_BLOCK as u32);
+            source.delay_left = stretcher.start_delay() as usize;
+            source.stretcher = Some(stretcher);
+            // Prime enough output that swapping sources does not start with
+            // silence while the stretcher builds its first stretch profile.
+            let target = (rate as f32 * 0.4) as usize + source.delay_left + STRETCH_BLOCK;
+            while source.out.len() < target
+                && !source.output_done
+                && source.cursor < source.samples.len()
+            {
+                source.fill();
+            }
+            source.drop_delay();
+        }
+        source
+    }
+
+    fn fill(&mut self) {
+        let Some(stretcher) = self.stretcher.as_mut() else {
+            return;
+        };
+        // Realtime mode also reports "no output yet" as the finished marker, so
+        // only the state after the final block counts as the end of the audio.
+        match stretcher.available() {
+            Some(frames) if frames > 0 => {
+                self.stalled = 0;
+                let mut buf = vec![0.0f32; (frames as usize).min(STRETCH_BLOCK)];
+                let got = stretcher.retrieve(&mut [&mut buf]) as usize;
+                self.out.extend(buf[..got].iter().copied());
+            }
+            None if self.input_done => self.output_done = true,
+            _ if self.input_done => {
+                self.stalled += 1;
+                if self.stalled > 32 {
+                    self.output_done = true;
+                }
+            }
+            _ => {
+                let want = (stretcher.samples_required() as usize).clamp(1, STRETCH_BLOCK);
+                let end = (self.cursor + want).min(self.samples.len());
+                let final_block = end == self.samples.len();
+                stretcher.process(&[&self.samples[self.cursor..end]], final_block);
+                self.cursor = end;
+                self.input_done = final_block;
+            }
+        }
+    }
+
+    fn drop_delay(&mut self) {
+        let n = self.delay_left.min(self.out.len());
+        self.out.drain(..n);
+        self.delay_left -= n;
+    }
+}
+
+impl Iterator for StretchSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.stretcher.is_none() {
+            let sample = self.samples.get(self.cursor).copied();
+            if sample.is_some() {
+                self.cursor += 1;
+            }
+            return sample;
+        }
+        loop {
+            if !self.out.is_empty() {
+                self.drop_delay();
+                if let Some(sample) = self.out.pop_front() {
+                    return Some(sample);
+                }
+            }
+            if self.output_done {
+                return None;
+            }
+            self.fill();
+        }
+    }
+}
+
+impl Source for StretchSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        NonZero::new(1).unwrap()
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        NonZero::new(self.rate).unwrap()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let remaining = self.samples.len().saturating_sub(self.cursor) as f64;
+        Some(Duration::from_secs_f64(
+            remaining / self.rate as f64 / self.speed as f64,
+        ))
+    }
+}
+
 enum PrepareMsg {
     Progress(usize, usize),
     Chunk {
@@ -137,10 +276,12 @@ struct ReadAlong {
     document: Option<PdfBook>,
     textures: HashMap<usize, (egui::TextureHandle, egui::TextureHandle)>,
     texture_width: u32,
-    play_audio: Vec<f32>,
+    play_chunks: Vec<Arc<Vec<f32>>>,
+    /// Book seconds at which each chunk starts.
+    chunk_starts: Vec<f32>,
+    /// Output seconds at which each queued source starts.
     source_starts: Vec<f32>,
-    position_offset: f32,
-    playback_rate: u32,
+    #[allow(dead_code)]
     device: Option<MixerDeviceSink>,
     player: Option<Player>,
     player_loaded: bool,
@@ -158,11 +299,6 @@ struct ReadAlong {
     dialog_t: f32,
     timings: HashMap<PathBuf, webgpu_tts::Timing>,
     synth: Option<(PathBuf, webgpu_tts::Timing)>,
-    /// Pending speed variant: (speed, stretched samples at the book's rate).
-    stretch: Option<(f32, mpsc::Receiver<Result<(Vec<f32>, u32), String>>)>,
-    /// Speed picked while the audio is still being synthesized: stretching
-    /// partial audio would cache a variant that is too short.
-    pending_speed: Option<f32>,
 }
 
 impl ReadAlong {
@@ -191,11 +327,6 @@ impl ReadAlong {
                     (None, None)
                 }
             };
-        let playback_rate = device
-            .as_ref()
-            .map(|h| h.config().sample_rate().get())
-            .unwrap_or(48_000);
-
         let mut args = std::env::args().skip(1);
         let path = args.next().unwrap_or_default();
         let limit = args.next().and_then(|s| s.parse().ok());
@@ -212,10 +343,9 @@ impl ReadAlong {
             document: None,
             textures: HashMap::new(),
             texture_width: 0,
-            play_audio: Vec::new(),
+            play_chunks: Vec::new(),
+            chunk_starts: Vec::new(),
             source_starts: Vec::new(),
-            position_offset: 0.0,
-            playback_rate,
             device,
             player,
             player_loaded: false,
@@ -231,8 +361,6 @@ impl ReadAlong {
             dialog_t: 0.0,
             timings: HashMap::new(),
             synth: None,
-            stretch: None,
-            pending_speed: None,
         };
         if !app.path.is_empty() {
             app.load();
@@ -255,13 +383,11 @@ impl ReadAlong {
         self.status = "Opening PDF...".to_string();
         self.book = None;
         self.document = None;
-        self.stretch = None;
-        self.pending_speed = None;
         self.textures.clear();
-        self.play_audio.clear();
+        self.play_chunks.clear();
+        self.chunk_starts.clear();
         self.source_starts.clear();
         self.hl_anim = None;
-        self.position_offset = 0.0;
         self.player_loaded = false;
         self.playing = false;
         let pdfium = match pdf::pdfium() {
@@ -313,97 +439,34 @@ impl ReadAlong {
         });
     }
 
-    fn add_chunk(&mut self, chunk: Book, done: usize, total: usize) {
-        let mut samples = chunk.samples.clone();
-        let mut note = String::new();
-        if (self.speed - 1.0).abs() >= 0.01 {
-            match voice::stretched_audio(&chunk.samples, chunk.sample_rate, self.speed) {
-                Ok(stretched) => samples = stretched,
-                Err(e) => {
-                    note.push_str(" (speed reverted)");
-                    self.speed = 1.0;
-                    eprintln!("Pitch-preserving speed unavailable: {e:#}");
-                }
-            }
+    fn add_chunk(&mut self, mut chunk: Book, done: usize, total: usize) {
+        let samples = Arc::new(std::mem::take(&mut chunk.samples));
+        let rate = chunk.sample_rate;
+        let start = self.book.as_ref().map_or(0.0, |book| book.duration);
+        self.chunk_starts.push(start);
+        self.play_chunks.push(Arc::clone(&samples));
+        self.source_starts.push(start / self.speed);
+        if let Some(player) = &self.player {
+            player.append(StretchSource::new(samples, rate, self.speed, 0));
         }
-        let play = if chunk.sample_rate == self.playback_rate {
-            samples
-        } else {
-            resample(&samples, chunk.sample_rate, self.playback_rate)
-        };
 
         if let Some(book) = self.book.as_mut() {
-            let start = self.play_audio.len() as f32 / self.playback_rate as f32;
-            self.play_audio.extend_from_slice(&play);
-            if let Some(player) = &self.player {
-                player.append(SamplesBuffer::new(
-                    NonZero::new(1).unwrap(),
-                    NonZero::new(self.playback_rate).unwrap(),
-                    play,
-                ));
-            }
-            self.source_starts.push(start);
             book.cached &= chunk.cached;
             book.duration += chunk.duration;
             book.sentences.extend(chunk.sentences);
-            book.samples.extend(chunk.samples);
         } else {
-            self.book = Some(chunk.clone());
-            self.play_audio = play.clone();
-            self.position_offset = 0.0;
-            self.source_starts.clear();
-            self.source_starts.push(0.0);
+            self.book = Some(chunk);
             if let Some(player) = &self.player {
-                player.append(SamplesBuffer::new(
-                    NonZero::new(1).unwrap(),
-                    NonZero::new(self.playback_rate).unwrap(),
-                    play,
-                ));
                 player.pause();
             }
             self.player_loaded = true;
             self.playing = false;
         }
-        self.status = format!(
-            "Ready: {} sentences (generating {done}/{total}){note}",
-            done
-        );
+        self.status = format!("Ready: {} sentences (generating {done}/{total})", done);
         eprintln!("audio ready: {done}/{total} sentences");
     }
 
     fn poll(&mut self) {
-        // A stretched speed variant arrives from its worker thread; until it
-        // does, playback stays at the old speed rather than stalling.
-        let ready = match &self.stretch {
-            Some((_, rx)) => rx.try_recv().ok(),
-            None => None,
-        };
-        if let Some(result) = ready {
-            let (speed, _) = self.stretch.take().unwrap();
-            match result {
-                Ok((stretched, rate)) => {
-                    let original = book_time(self.position(), self.speed);
-                    let was_playing = self.playing;
-                    self.stop();
-                    self.speed = speed;
-                    self.play_audio = if rate == self.playback_rate {
-                        stretched
-                    } else {
-                        resample(&stretched, rate, self.playback_rate)
-                    };
-                    self.start_at(original);
-                    if !was_playing {
-                        if let Some(player) = &self.player {
-                            player.pause();
-                        }
-                        self.playing = false;
-                    }
-                    self.status = format!("Speed {speed}x");
-                }
-                Err(e) => self.status = format!("Could not change speed: {e}"),
-            }
-        }
-
         let Some((pdf, base)) = self.synth.clone() else {
             return;
         };
@@ -425,6 +488,7 @@ impl ReadAlong {
                 }
                 PrepareMsg::Chunk { book, done, total } => self.add_chunk(book, done, total),
                 PrepareMsg::Done(Ok(book)) => {
+                    let sentences = book.sentences.len();
                     let mut note = String::new();
                     if self.limit.is_some() {
                         note.push_str(" (preview)");
@@ -432,39 +496,15 @@ impl ReadAlong {
                     if book.cached {
                         note.push_str(" (cached)");
                     }
+                    // Every cached or synthesized chunk already arrived as a
+                    // PrepareMsg::Chunk. Only an empty book has no player audio.
                     if self.book.is_none() {
-                        let mut samples = book.samples.clone();
-                        if (self.speed - 1.0).abs() >= 0.01 {
-                            match voice::stretched_audio(
-                                &book.samples,
-                                book.sample_rate,
-                                self.speed,
-                            ) {
-                                Ok(stretched) => samples = stretched,
-                                Err(e) => {
-                                    note.push_str(" (speed reverted)");
-                                    self.speed = 1.0;
-                                    eprintln!("Pitch-preserving speed unavailable: {e:#}");
-                                }
-                            }
-                        }
-                        if let Some(handle) = &self.device {
-                            self.playback_rate = handle.config().sample_rate().get();
-                            self.play_audio = if book.sample_rate == self.playback_rate {
-                                samples
-                            } else {
-                                resample(&samples, book.sample_rate, self.playback_rate)
-                            };
-                        }
+                        self.book = Some(book);
                     }
-                    self.status = format!("Ready: {} sentences{}", book.sentences.len(), note);
-                    self.book = Some(book);
+                    self.status = format!("Ready: {sentences} sentences{note}");
                     self.receiver = None;
                     self.last_scrolled = None;
                     self.hl_anim = None;
-                    if let Some(speed) = self.pending_speed.take() {
-                        self.set_speed(speed);
-                    }
                 }
                 PrepareMsg::Done(Err(e)) => {
                     self.status = e;
@@ -495,70 +535,64 @@ impl ReadAlong {
             .len()
             .saturating_sub(player.len())
             .min(self.source_starts.len().saturating_sub(1));
-        self.position_offset
-            + self.source_starts.get(index).copied().unwrap_or(0.0)
-            + player.get_pos().as_secs_f32()
+        self.source_starts.get(index).copied().unwrap_or(0.0) + player.get_pos().as_secs_f32()
     }
 
     fn set_speed(&mut self, speed: f32) {
-        if (speed - self.speed).abs() < 0.01 || self.book.is_none() {
+        if (speed - self.speed).abs() < 0.01 || self.play_chunks.is_empty() {
             return;
         }
-        if self
-            .stretch
-            .as_ref()
-            .is_some_and(|(s, _)| (*s - speed).abs() < 0.01)
-        {
-            return;
+        let at = book_time(self.position(), self.speed);
+        let was_playing = self.playing;
+        self.speed = speed;
+        self.start_at(at);
+        if !was_playing {
+            if let Some(player) = &self.player {
+                player.pause();
+            }
+            self.playing = false;
         }
-        if self.receiver.is_some() {
-            // The book is still growing; stretching now would only cover the
-            // audio that exists so far.
-            self.pending_speed = Some(speed);
-            self.status = format!("Speed {speed}x when the audio is ready");
-            return;
-        }
-        let Some(book) = &self.book else { return };
-        let (samples, rate) = (book.samples.clone(), book.sample_rate);
-        // Stretching runs over the whole track in-process: under a second for
-        // a short PDF, tens of seconds for an hour of audio, so it must not run
-        // on the UI thread.
-        let (tx, rx) = mpsc::channel();
-        self.stretch = Some((speed, rx));
-        self.status = format!("Time-stretching audio for {speed}x...");
-        std::thread::spawn(move || {
-            let result = voice::stretched_audio(&samples, rate, speed)
-                .map(|stretched| (stretched, rate))
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(result);
-        });
+        self.status = format!("Speed {speed}x");
     }
 
     fn start_at(&mut self, seconds: f32) {
         let Some(player) = &self.player else { return };
-        if self.play_audio.is_empty() {
+        if self.play_chunks.is_empty() {
             return;
         }
-        let elapsed = seek_position(seconds.max(0.0), self.speed).as_secs_f32();
-        let start = (elapsed * self.playback_rate as f32) as usize;
-        let start = start.min(self.play_audio.len());
+        let rate = self.book.as_ref().map_or(24_000, |book| book.sample_rate);
+        let at = seconds.max(0.0);
+        let index = self
+            .chunk_starts
+            .iter()
+            .rposition(|start| *start <= at)
+            .unwrap_or(0);
+        let offset = ((at - self.chunk_starts[index]) * rate as f32) as usize;
+        let offset = offset.min(self.play_chunks[index].len().saturating_sub(1));
+
         player.stop();
-        player.append(SamplesBuffer::new(
-            NonZero::new(1).unwrap(),
-            NonZero::new(self.playback_rate).unwrap(),
-            self.play_audio[start..].to_vec(),
-        ));
-        player.pause();
-        self.position_offset = elapsed;
         self.source_starts.clear();
-        self.source_starts.push(0.0);
+        let mut out = seek_position(at, self.speed).as_secs_f32();
+        for (i, chunk) in self.play_chunks.iter().enumerate().skip(index) {
+            let start = if i == index { offset } else { 0 };
+            player.append(StretchSource::new(
+                Arc::clone(chunk),
+                rate,
+                self.speed,
+                start,
+            ));
+            self.source_starts.push(out);
+            let frames = chunk.len().saturating_sub(start) as f64;
+            out += (frames / rate as f64 / self.speed as f64) as f32;
+        }
+        player.pause();
         self.player_loaded = true;
         player.play();
         self.playing = true;
     }
 
     fn toggle(&mut self) {
-        if self.book.is_none() || self.play_audio.is_empty() {
+        if self.book.is_none() || self.play_chunks.is_empty() {
             self.status = "Load a PDF first.".to_string();
             return;
         }
@@ -587,7 +621,6 @@ impl ReadAlong {
         self.playing = false;
         self.player_loaded = false;
         self.source_starts.clear();
-        self.position_offset = 0.0;
     }
 
     fn close_document(&mut self) {
@@ -595,7 +628,8 @@ impl ReadAlong {
         self.book = None;
         self.document = None;
         self.textures.clear();
-        self.play_audio.clear();
+        self.play_chunks.clear();
+        self.chunk_starts.clear();
         self.last_scrolled = None;
         self.hl_anim = None;
         self.status = "Document closed.".to_string();
@@ -611,7 +645,8 @@ impl ReadAlong {
                     self.book = None;
                     self.document = None;
                     self.textures.clear();
-                    self.play_audio.clear();
+                    self.play_chunks.clear();
+                    self.chunk_starts.clear();
                     self.receiver = None;
                     self.last_scrolled = None;
                     self.hl_anim = None;
@@ -809,22 +844,6 @@ fn ink_mask(rgba: &[u8]) -> Vec<u8> {
                 channel(pixel[2]),
                 alpha,
             ]
-        })
-        .collect()
-}
-
-fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || samples.is_empty() {
-        return samples.to_vec();
-    }
-    let len = (samples.len() as u64 * to as u64 / from as u64) as usize;
-    (0..len)
-        .map(|i| {
-            let pos = i as f64 * from as f64 / to as f64;
-            let lo = pos as usize;
-            let hi = (lo + 1).min(samples.len() - 1);
-            let t = (pos - lo as f64) as f32;
-            samples[lo] * (1.0 - t) + samples[hi] * t
         })
         .collect()
 }
@@ -2083,6 +2102,36 @@ mod smoke {
     fn speed_conversion_matches_playback_timing() {
         assert_eq!(book_time(4.0, 2.0), 8.0);
         assert_eq!(seek_position(2.0, 2.0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn speed_one_passes_the_chunk_through() {
+        let samples = Arc::new(vec![0.0, 0.5, -0.5, 1.0]);
+        let source = StretchSource::new(samples, 24_000, 1.0, 2);
+        assert_eq!(source.collect::<Vec<f32>>(), vec![-0.5, 1.0]);
+    }
+
+    fn tone(seconds: u32, rate: u32) -> Arc<Vec<f32>> {
+        Arc::new(
+            (0..seconds * rate)
+                .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / rate as f32).sin() * 0.2)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn realtime_stretch_renders_the_whole_chunk_at_each_speed() {
+        let rate = 24_000;
+        for speed in [0.75f32, 1.5, 2.0] {
+            let out: Vec<f32> = StretchSource::new(tone(4, rate), rate, speed, 0).collect();
+            let expected = (4 * rate) as f32 / speed;
+            assert!(
+                (out.len() as f32 - expected).abs() < expected * 0.05,
+                "speed {speed}: {} frames, expected {expected}",
+                out.len()
+            );
+            assert!(out.iter().all(|v| v.is_finite()), "speed {speed}");
+        }
     }
 
     #[test]

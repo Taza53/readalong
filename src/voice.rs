@@ -1,7 +1,6 @@
 use crate::phonemes::{Phonemizer, Scheme};
 use crate::text::{normalized, word_spans, WordSpan};
 use anyhow::{anyhow, ensure, Context, Result};
-use rubberband::{Options, Stretcher};
 use sherpa_onnx::{
     AlignmentInterval, ForcedAligner, ForcedAlignerConfig, GenerationConfig, OfflineTts,
     OfflineTtsConfig, OfflineTtsKokoroModelConfig,
@@ -822,45 +821,6 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
     Ok(())
 }
 
-/// Rubber Band changes tempo without changing pitch. Rodio's speed adapter
-/// cannot do that, so non-1x audio is stretched in memory on a worker thread.
-pub fn stretched_audio(samples: &[f32], sample_rate: u32, speed: f32) -> Result<Vec<f32>> {
-    ensure!(speed.is_finite() && speed > 0.0, "Invalid playback speed");
-    if (speed - 1.0).abs() < 0.01 || samples.is_empty() {
-        return Ok(samples.to_vec());
-    }
-
-    // The default R2/offline preset matches `rubberband -T<speed>`; -T is
-    // tempo, so the stretcher takes its inverse as the time ratio.
-    let mut stretcher = Stretcher::new(sample_rate, 1, Options::default(), 1.0 / speed as f64, 1.0);
-    const BLOCK: usize = 65_536;
-    let blocks: Vec<&[f32]> = samples.chunks(BLOCK).collect();
-    let last = blocks.len() - 1;
-    for (i, block) in blocks.iter().enumerate() {
-        stretcher.study(&[*block], i == last);
-    }
-
-    let mut out = Vec::with_capacity((samples.len() as f64 / speed as f64) as usize);
-    let mut buf = vec![0.0f32; BLOCK];
-    for (i, block) in blocks.iter().enumerate() {
-        stretcher.process(&[*block], i == last);
-        loop {
-            match stretcher.available() {
-                Some(frames) if frames > 0 => {
-                    let take = (frames as usize).min(buf.len());
-                    let got = stretcher.retrieve(&mut [&mut buf[..take]]) as usize;
-                    out.extend_from_slice(&buf[..got]);
-                    if got == 0 {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-    }
-    Ok(out)
-}
-
 pub fn clear_cache(pdf: &Path) -> Result<()> {
     clear_cache_in(&cache_dir(), pdf)
 }
@@ -1498,22 +1458,5 @@ mod tests {
         assert!(wav.exists());
         assert!(!variant.exists());
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn speed_one_returns_source_samples() {
-        let samples = vec![0.0, 0.5, -0.5];
-        let out = stretched_audio(&samples, 24_000, 1.0).unwrap();
-        assert_eq!(out, samples);
-    }
-
-    #[test]
-    fn rubberband_shortens_audio_at_double_speed() {
-        let rate = 24_000;
-        let samples: Vec<f32> = (0..rate)
-            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / rate as f32).sin() * 0.2)
-            .collect();
-        let out = stretched_audio(&samples, rate, 2.0).unwrap();
-        assert!(out.len() > 10_000 && out.len() < 14_000, "{}", out.len());
     }
 }
