@@ -526,35 +526,17 @@ mod tests {
     use super::*;
 
     fn box_at(y: f32, h: f32) -> CharBox {
-        CharBox {
-            page: 0,
-            left: 0.0,
-            bottom: y,
-            right: 1.0,
-            top: y + h,
-        }
+        CharBox::glyph(0, 0.0, y, 1.0, y + h)
     }
 
     /// A box that advances sideways, for rules that read how far apart two
     /// glyphs are drawn.
     fn box_at_x(left: f32, y: f32, h: f32) -> CharBox {
-        CharBox {
-            page: 0,
-            left,
-            bottom: y,
-            right: left + 6.9,
-            top: y + h,
-        }
+        CharBox::glyph(0, left, y, left + 6.9, y + h)
     }
 
     fn box_at_span(left: f32, right: f32, y: f32, h: f32) -> CharBox {
-        CharBox {
-            page: 0,
-            left,
-            bottom: y,
-            right,
-            top: y + h,
-        }
+        CharBox::glyph(0, left, y, right, y + h)
     }
 
     #[test]

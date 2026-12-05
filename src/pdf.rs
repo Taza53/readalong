@@ -9,13 +9,34 @@ use std::path::{Path, PathBuf};
 
 use crate::voice::model_dir;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct CharBox {
     pub page: usize,
     pub left: f32,
     pub bottom: f32,
     pub right: f32,
     pub top: f32,
+    /// The glyph's own ink.  `bottom`/`top` are the font's line box, which the
+    /// ligature and superscript heuristics compare; the highlight band takes
+    /// the ink so a large font on the same line cannot stretch the band over
+    /// the lines above and below.
+    pub ink_bottom: f32,
+    pub ink_top: f32,
+}
+
+impl CharBox {
+    /// A box whose ink is the whole box: a drawn rule, or a test glyph.
+    pub fn glyph(page: usize, left: f32, bottom: f32, right: f32, top: f32) -> Self {
+        CharBox {
+            page,
+            left,
+            bottom,
+            right,
+            top,
+            ink_bottom: bottom,
+            ink_top: top,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,13 +136,13 @@ fn drawn_bars(page: &PdfPage, tokens: &[(char, CharBox)]) -> Vec<(usize, CharBox
             continue;
         }
         let Ok(quad) = object.bounds() else { continue };
-        let bar = CharBox {
-            page: 0,
-            left: quad.left().value,
-            bottom: quad.bottom().value,
-            right: quad.right().value,
-            top: quad.top().value,
-        };
+        let bar = CharBox::glyph(
+            0,
+            quad.left().value,
+            quad.bottom().value,
+            quad.right().value,
+            quad.top().value,
+        );
         if bar.top - bar.bottom > 1.5 || bar.right - bar.left > 12.0 {
             continue;
         }
@@ -175,13 +196,28 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
             let Some(s) = ch.unicode_string() else {
                 continue;
             };
+            // Tight bounds are the glyph's ink: the loose box is the font's line
+            // box, and on a mixed-size line that inflates the highlight band
+            // until it covers the lines above and below.
+            // Tight bounds are the glyph's ink; loose bounds are the font's
+            // line box, which is what tells a ligature from a parenthesis.
             let bounds = ch.loose_bounds()?;
+            let ink = ch.tight_bounds().unwrap_or(bounds);
+            // An empty ink box (a space, a dotless glyph) would make a band of
+            // zero height, so keep the line box in that case.
+            let (ink_bottom, ink_top) = if ink.top().value - ink.bottom().value >= 1.0 {
+                (ink.bottom().value, ink.top().value)
+            } else {
+                (bounds.bottom().value, bounds.top().value)
+            };
             let box_ = CharBox {
                 page: page_index,
                 left: bounds.left().value,
                 bottom: bounds.bottom().value,
                 right: bounds.right().value,
                 top: bounds.top().value,
+                ink_bottom,
+                ink_top,
             };
             for c in s.chars() {
                 if c.is_whitespace() {
@@ -260,10 +296,10 @@ pub fn render_page(
 
 pub fn screen_box(page: &PageLayout, b: CharBox, rect: egui::Rect) -> egui::Rect {
     let corners = [
-        (b.left, b.bottom),
-        (b.left, b.top),
-        (b.right, b.bottom),
-        (b.right, b.top),
+        (b.left, b.ink_bottom),
+        (b.left, b.ink_top),
+        (b.right, b.ink_bottom),
+        (b.right, b.ink_top),
     ];
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -298,13 +334,7 @@ mod tests {
     use super::{expand_ligature, expand_ligatures, CharBox};
 
     fn box_at(bottom: f32, h: f32) -> CharBox {
-        CharBox {
-            page: 0,
-            left: 0.0,
-            bottom,
-            right: 1.0,
-            top: bottom + h,
-        }
+        CharBox::glyph(0, 0.0, bottom, 1.0, bottom + h)
     }
 
     fn text(tokens: &[(char, CharBox)]) -> String {

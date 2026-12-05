@@ -743,20 +743,22 @@ impl ReadAlong {
 fn merge_line_boxes(boxes: &[CharBox]) -> Vec<CharBox> {
     let mut lines: Vec<(usize, f32, f32, CharBox)> = Vec::new();
     for &b in boxes {
-        let center = (b.bottom + b.top) * 0.5;
-        let tolerance = ((b.top - b.bottom).abs() * 0.6).max(1.5);
-        if let Some((_, line_center, line_tolerance, merged)) =
-            lines
-                .iter_mut()
-                .find(|(page, line_center, line_tolerance, _)| {
-                    *page == b.page
-                        && (center - *line_center).abs() <= line_tolerance.max(tolerance)
-                })
+        let center = (b.ink_bottom + b.ink_top) * 0.5;
+        // Glyph height sets how close two boxes must be to be one line, but a
+        // font whose box spans the whole line height must not reach the line
+        // below: 5pt is wider than one printed line's own glyph spread.
+        let tolerance = ((b.ink_top - b.ink_bottom).abs() * 0.6).clamp(1.5, 5.0);
+        if let Some((_, line_center, line_tolerance, merged)) = lines
+            .iter_mut()
+            .filter(|(page, line_center, line_tolerance, _)| {
+                *page == b.page && (center - *line_center).abs() <= line_tolerance.max(tolerance)
+            })
+            .min_by(|a, other| (a.1 - center).abs().total_cmp(&(other.1 - center).abs()))
         {
             merged.left = merged.left.min(b.left);
             merged.right = merged.right.max(b.right);
-            merged.bottom = merged.bottom.min(b.bottom);
-            merged.top = merged.top.max(b.top);
+            merged.ink_bottom = merged.ink_bottom.min(b.ink_bottom);
+            merged.ink_top = merged.ink_top.max(b.ink_top);
             *line_center = (*line_center + center) * 0.5;
             *line_tolerance = line_tolerance.max(tolerance);
         } else {
@@ -814,6 +816,8 @@ fn slide(from: CharBox, to: CharBox, t: f32) -> CharBox {
         right: mix(from.right, to.right),
         bottom: mix(from.bottom, to.bottom),
         top: mix(from.top, to.top),
+        ink_bottom: mix(from.ink_bottom, to.ink_bottom),
+        ink_top: mix(from.ink_top, to.ink_top),
     }
 }
 
@@ -824,6 +828,8 @@ fn union_box(boxes: &[CharBox]) -> Option<CharBox> {
         out.right = out.right.max(b.right);
         out.bottom = out.bottom.min(b.bottom);
         out.top = out.top.max(b.top);
+        out.ink_bottom = out.ink_bottom.min(b.ink_bottom);
+        out.ink_top = out.ink_top.max(b.ink_top);
     }
     Some(out)
 }
@@ -1952,68 +1958,32 @@ mod smoke {
                 (
                     0,
                     1,
-                    CharBox {
-                        page: 0,
-                        left: 10.0,
-                        bottom: 20.0,
-                        right: 20.0,
-                        top: 30.0,
-                    },
+                    CharBox::glyph(0, 10.0, 20.0, 20.0, 30.0),
                 ),
                 (
                     1,
                     2,
-                    CharBox {
-                        page: 0,
-                        left: 20.0,
-                        bottom: 20.0,
-                        right: 30.0,
-                        top: 30.0,
-                    },
+                    CharBox::glyph(0, 20.0, 20.0, 30.0, 30.0),
                 ),
                 (
                     2,
                     3,
-                    CharBox {
-                        page: 0,
-                        left: 30.0,
-                        bottom: 20.0,
-                        right: 40.0,
-                        top: 30.0,
-                    },
+                    CharBox::glyph(0, 30.0, 20.0, 40.0, 30.0),
                 ),
                 (
                     3,
                     4,
-                    CharBox {
-                        page: 0,
-                        left: 40.0,
-                        bottom: 20.0,
-                        right: 50.0,
-                        top: 30.0,
-                    },
+                    CharBox::glyph(0, 40.0, 20.0, 50.0, 30.0),
                 ),
                 (
                     4,
                     5,
-                    CharBox {
-                        page: 0,
-                        left: 50.0,
-                        bottom: 20.0,
-                        right: 60.0,
-                        top: 30.0,
-                    },
+                    CharBox::glyph(0, 50.0, 20.0, 60.0, 30.0),
                 ),
                 (
                     6,
                     7,
-                    CharBox {
-                        page: 0,
-                        left: 70.0,
-                        bottom: 20.0,
-                        right: 80.0,
-                        top: 30.0,
-                    },
+                    CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0),
                 ),
             ],
         };
@@ -2037,13 +2007,7 @@ mod smoke {
             chars: vec![(
                 6,
                 7,
-                CharBox {
-                    page: 0,
-                    left: 70.0,
-                    bottom: 20.0,
-                    right: 80.0,
-                    top: 30.0,
-                },
+                CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0),
             )],
         };
         let book = Book {
@@ -2158,13 +2122,7 @@ mod smoke {
     }
 
     fn glyph(page: usize, left: f32, bottom: f32, right: f32, top: f32) -> CharBox {
-        CharBox {
-            page,
-            left,
-            bottom,
-            right,
-            top,
-        }
+        CharBox::glyph(page, left, bottom, right, top)
     }
 
     #[test]
@@ -2175,6 +2133,33 @@ mod smoke {
         ]);
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].left, merged[0].right), (0.0, 13.0));
+    }
+
+    #[test]
+    fn the_marker_slide_interpolates_page_space_boxes() {
+        let mid = slide(
+            glyph(0, 0.0, 10.0, 10.0, 20.0),
+            glyph(0, 20.0, 30.0, 30.0, 40.0),
+            0.5,
+        );
+        assert_eq!(
+            (mid.left, mid.right, mid.bottom, mid.top),
+            (10.0, 20.0, 20.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn a_tall_font_box_does_not_reach_the_next_line() {
+        // pg5-7handbook.pdf: the math font reports a box the height of the whole
+        // printed line, so the prose line 17pt below stays its own strip.
+        let merged = merge_line_boxes(&[
+            glyph(0, 0.0, 354.1, 30.0, 378.7),
+            glyph(0, 32.0, 366.3, 46.0, 374.2),
+            glyph(0, 0.0, 379.9, 28.0, 387.7),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!((merged[0].left, merged[0].right), (0.0, 46.0));
+        assert_eq!(merged[0].top, 378.7);
     }
 
     #[test]
