@@ -493,11 +493,15 @@ impl ReadAlong {
             }
         }
         let timing = webgpu_tts::timing().since(base);
-        self.timings.insert(pdf.clone(), timing);
-        if self.receiver.is_none() {
-            if let Err(e) = voice::save_timing(&pdf, timing) {
-                eprintln!("Could not save synthesis timings: {e:#}");
+        if timing.decode_calls > 0 {
+            self.timings.insert(pdf.clone(), timing);
+            if self.receiver.is_none() {
+                if let Err(e) = voice::save_timing(&pdf, timing) {
+                    eprintln!("Could not save synthesis timings: {e:#}");
+                }
             }
+        }
+        if self.receiver.is_none() {
             self.synth = None;
         }
     }
@@ -1811,7 +1815,7 @@ impl ReadAlong {
             } else {
                 ui.label(
                     RichText::new(
-                        "No timings saved for this audio: it was built before timings were recorded.",
+                        "No timings recorded for this audio.",
                     )
                     .color(MUTED)
                     .size(12.0),
