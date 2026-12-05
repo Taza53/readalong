@@ -1709,93 +1709,91 @@ impl ReadAlong {
             .frame(dialog_frame(ctx, t))
             .backdrop_color(dialog_backdrop(t))
             .show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Audio info").strong().size(15.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if glyph_button(ui, Glyph::Close, MUTED).clicked() {
-                        close = true;
-                    }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Audio info").strong().size(15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if glyph_button(ui, Glyph::Close, MUTED).clicked() {
+                            close = true;
+                        }
+                    });
                 });
-            });
-            ui.add_space(10.0);
-            egui::Grid::new("cache-info-grid")
-                .num_columns(2)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Folder").color(MUTED).size(12.0));
-                    ui.add(
-                        Label::new(
-                            RichText::new(cache.dir.display().to_string())
-                                .monospace()
-                                .size(11.0),
-                        )
-                        .selectable(true),
-                    );
-                    ui.end_row();
-                    ui.label(RichText::new("Cache size").color(MUTED).size(12.0));
-                    ui.label(human_bytes(cache.bytes));
-                    ui.end_row();
-                    ui.label(RichText::new("Added").color(MUTED).size(12.0));
-                    ui.label(
-                        cache
-                            .added
-                            .map(ago)
-                            .unwrap_or_else(|| "not synthesized yet".into()),
-                    );
-                    ui.end_row();
-                });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
-            if !webgpu_tts::enabled() {
-                ui.label(RichText::new("WebGPU timings only").color(MUTED).size(12.0));
-            } else if let Some(t) = timing.filter(|t| t.decode_calls > 0) {
-                let ms = |ns: u64| ns as f64 / 1e6;
-                egui::Grid::new("timing-grid")
+                ui.add_space(10.0);
+                egui::Grid::new("cache-info-grid")
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Encode").color(MUTED).size(12.0));
-                        ui.label(format!(
-                            "last {:.1} ms · avg {:.1} ms per call",
-                            ms(t.last_encode_ns),
-                            ms(t.encode_ns) / t.encode_calls as f64
-                        ));
+                        ui.label(RichText::new("Folder").color(MUTED).size(12.0));
+                        ui.add(
+                            Label::new(
+                                RichText::new(cache.dir.display().to_string())
+                                    .monospace()
+                                    .size(11.0),
+                            )
+                            .selectable(true),
+                        );
                         ui.end_row();
-                        ui.label(RichText::new("Decode").color(MUTED).size(12.0));
-                        ui.label(format!(
-                            "last {:.1} ms · avg {:.1} ms per call · {:.1}× realtime",
-                            ms(t.last_decode_ns),
-                            ms(t.decode_ns) / t.decode_calls as f64,
-                            t.audio_seconds / (t.decode_ns as f64 / 1e9)
-                        ));
+                        ui.label(RichText::new("Cache size").color(MUTED).size(12.0));
+                        ui.label(human_bytes(cache.bytes));
                         ui.end_row();
-                        ui.label(RichText::new("Audio").color(MUTED).size(12.0));
-                        ui.label(format_time(t.audio_seconds as f32));
+                        ui.label(RichText::new("Added").color(MUTED).size(12.0));
+                        ui.label(
+                            cache
+                                .added
+                                .map(ago)
+                                .unwrap_or_else(|| "not synthesized yet".into()),
+                        );
                         ui.end_row();
                     });
-                ui.label(
-                    RichText::new("A call is one batch of sentences, not one sentence.")
-                        .color(MUTED)
-                        .size(11.0),
-                );
-            } else if cache.bytes == 0 {
-                ui.label(
-                    RichText::new("No audio yet. Press Play and ReadAlong builds it.")
-                        .color(MUTED)
-                        .size(12.0),
-                );
-            } else {
-                ui.label(
-                    RichText::new(
-                        "No timings recorded for this audio.",
-                    )
-                    .color(MUTED)
-                    .size(12.0),
-                );
-            }
-        });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                if !webgpu_tts::enabled() {
+                    ui.label(RichText::new("WebGPU timings only").color(MUTED).size(12.0));
+                } else if let Some(t) = timing.filter(|t| t.decode_calls > 0) {
+                    let ms = |ns: u64| ns as f64 / 1e6;
+                    egui::Grid::new("timing-grid")
+                        .num_columns(2)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Encode").color(MUTED).size(12.0));
+                            ui.label(format!(
+                                "last {:.1} ms · avg {:.1} ms per call",
+                                ms(t.last_encode_ns),
+                                ms(t.encode_ns) / t.encode_calls as f64
+                            ));
+                            ui.end_row();
+                            ui.label(RichText::new("Decode").color(MUTED).size(12.0));
+                            ui.label(format!(
+                                "last {:.1} ms · avg {:.1} ms per call · {:.1}× realtime",
+                                ms(t.last_decode_ns),
+                                ms(t.decode_ns) / t.decode_calls as f64,
+                                t.audio_seconds / (t.decode_ns as f64 / 1e9)
+                            ));
+                            ui.end_row();
+                            ui.label(RichText::new("Audio").color(MUTED).size(12.0));
+                            ui.label(format_time(t.audio_seconds as f32));
+                            ui.end_row();
+                        });
+                    ui.label(
+                        RichText::new("A call is one batch of sentences, not one sentence.")
+                            .color(MUTED)
+                            .size(11.0),
+                    );
+                } else if cache.bytes == 0 {
+                    ui.label(
+                        RichText::new("No audio yet. Press Play and ReadAlong builds it.")
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("No timings recorded for this audio.")
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                }
+            });
         if close || response.should_close() {
             self.info = None;
         }
