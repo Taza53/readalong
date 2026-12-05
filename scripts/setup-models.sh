@@ -2,7 +2,7 @@
 # One-time download. Models live outside the repo and are never committed.
 set -euo pipefail
 
-for tool in espeak-ng rubberband; do
+for tool in espeak-ng; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "$tool is required. Install it with your package manager." >&2
     exit 1

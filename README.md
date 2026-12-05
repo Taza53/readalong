@@ -18,12 +18,13 @@ cargo build --release
 bash scripts/setup-models.sh   # one-time download, ~550 MB, stored outside git
 ```
 
-`espeak-ng` and `rubberband` must be installed. Setup also needs
+`espeak-ng` must be installed; building needs a C++ toolchain and libclang
+because Rubber Band is compiled in. Setup also needs
 `python3 -m pip install onnx` to generate the WebGPU model (a further 311 MB on
 disk). Models, the English lexicons
 and the PDFium shared library go to `~/.local/share/readalong/models`
-(`$XDG_DATA_HOME` overrides it). Generated audio, word timings and speed
-variants are cached in per-PDF directories under `~/.local/share/readalong/cache`
+(`$XDG_DATA_HOME` overrides it). Generated audio and word timings
+are cached in per-PDF directories under `~/.local/share/readalong/cache`
 and reused on the next open. Added PDFs are stored in
 `~/.local/share/readalong/library.txt`. The default app needs no network at runtime.
 
@@ -50,7 +51,7 @@ scripts/build-appimage.sh          # → ReadAlong.AppImage, ~390 MB
 ```
 
 Bundles the binary, the ONNX Runtime WebGPU/Dawn and sherpa-alignment libraries,
-the `espeak-ng` and `rubberband` CLIs with their library closures, and the trimmed
+the `espeak-ng` CLI with its library closure, and the trimmed
 model set the app actually loads (encoder/decoder ONNX, tokenizer, voice pack,
 lexicons, MFA aligner, pdfium). The unpatched model variants and the sherpa
 multi-lang ONNX are never loaded and stay out. Kokoro-FastAPI is not packaged;

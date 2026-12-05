@@ -10,6 +10,7 @@ eframe = "0.37"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "webgpu", "api-31", "download-binaries", "copy-dylibs", "tls-native"] }
 pdfium-render = "0.9.6"
 rodio = "0.23"
+rubberband = "0.1"
 serde_json = "1"
 sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
 ureq = "2.12"

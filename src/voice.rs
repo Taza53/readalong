@@ -1,6 +1,7 @@
 use crate::phonemes::{Phonemizer, Scheme};
 use crate::text::{normalized, word_spans, WordSpan};
 use anyhow::{anyhow, ensure, Context, Result};
+use rubberband::{Options, Stretcher};
 use sherpa_onnx::{
     AlignmentInterval, ForcedAligner, ForcedAlignerConfig, GenerationConfig, OfflineTts,
     OfflineTtsConfig, OfflineTtsKokoroModelConfig,
@@ -733,8 +734,18 @@ fn cache_files(dir: &Path, key: u64) -> (PathBuf, PathBuf) {
     )
 }
 
-fn speed_file(dir: &Path, key: u64, speed: f32) -> PathBuf {
-    dir.join(format!("{key:016x}-{speed:.2}.wav"))
+fn remove_speed_variants(dir: &Path, key: u64) {
+    let prefix = format!("{key:016x}-");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.path().extension().is_some_and(|ext| ext == "wav")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn load_cached(pdf: &Path, sentences: &[(String, usize)]) -> Option<Book> {
@@ -742,10 +753,13 @@ fn load_cached(pdf: &Path, sentences: &[(String, usize)]) -> Option<Book> {
 }
 
 fn load_cached_from(dir: &Path, pdf: &Path, sentences: &[(String, usize)]) -> Option<Book> {
-    let (wav, timings) = cache_files(dir, cache_key(pdf, sentences));
+    let key = cache_key(pdf, sentences);
+    let (wav, timings) = cache_files(dir, key);
     let (samples, sample_rate) = read_wav(&wav).ok()?;
     let metadata = fs::read_to_string(timings).ok()?;
     let (sentences, duration) = parse_timings(&metadata, sentences, &samples, sample_rate)?;
+    // Older builds saved a WAV per speed; they are no longer used.
+    remove_speed_variants(dir, key);
     Some(Book {
         sentences,
         samples,
@@ -791,64 +805,42 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
 }
 
 /// Rubber Band changes tempo without changing pitch. Rodio's speed adapter
-/// cannot do that, so speed variants are time-stretched and cached per PDF.
-pub fn stretched_audio(
-    pdf: &Path,
-    sentences: &[(String, usize)],
-    samples: &[f32],
-    sample_rate: u32,
-    speed: f32,
-) -> Result<Vec<f32>> {
-    stretched_audio_in(
-        &cache_dir_for(pdf),
-        pdf,
-        sentences,
-        samples,
-        sample_rate,
-        speed,
-    )
-}
-
-fn stretched_audio_in(
-    dir: &Path,
-    pdf: &Path,
-    sentences: &[(String, usize)],
-    samples: &[f32],
-    sample_rate: u32,
-    speed: f32,
-) -> Result<Vec<f32>> {
+/// cannot do that, so non-1x audio is stretched in memory on a worker thread.
+pub fn stretched_audio(samples: &[f32], sample_rate: u32, speed: f32) -> Result<Vec<f32>> {
     ensure!(speed.is_finite() && speed > 0.0, "Invalid playback speed");
-    if (speed - 1.0).abs() < 0.01 {
+    if (speed - 1.0).abs() < 0.01 || samples.is_empty() {
         return Ok(samples.to_vec());
     }
 
-    fs::create_dir_all(dir)?;
-    let key = cache_key(pdf, sentences);
-    let (wav, _) = cache_files(dir, key);
-    if !wav.is_file() {
-        write_wav(&wav, samples, sample_rate)?;
+    // The default R2/offline preset matches `rubberband -T<speed>`; -T is
+    // tempo, so the stretcher takes its inverse as the time ratio.
+    let mut stretcher = Stretcher::new(sample_rate, 1, Options::default(), 1.0 / speed as f64, 1.0);
+    const BLOCK: usize = 65_536;
+    let blocks: Vec<&[f32]> = samples.chunks(BLOCK).collect();
+    let last = blocks.len() - 1;
+    for (i, block) in blocks.iter().enumerate() {
+        stretcher.study(&[*block], i == last);
     }
 
-    let out = speed_file(dir, key, speed);
-    if !out.is_file() {
-        let output = Command::new("rubberband")
-            .arg(format!("-T{speed}"))
-            .arg(&wav)
-            .arg(&out)
-            .output()
-            .context("rubberband is required for pitch-preserving speed")?;
-        ensure!(
-            output.status.success(),
-            "rubberband failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    let mut out = Vec::with_capacity((samples.len() as f64 / speed as f64) as usize);
+    let mut buf = vec![0.0f32; BLOCK];
+    for (i, block) in blocks.iter().enumerate() {
+        stretcher.process(&[*block], i == last);
+        loop {
+            match stretcher.available() {
+                Some(frames) if frames > 0 => {
+                    let take = (frames as usize).min(buf.len());
+                    let got = stretcher.retrieve(&mut [&mut buf[..take]]) as usize;
+                    out.extend_from_slice(&buf[..got]);
+                    if got == 0 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
     }
-    let (stretched, rate) = read_wav(&out)?;
-    ensure!(
-        rate == sample_rate,
-        "rubberband changed the sample rate from {sample_rate} to {rate}"
-    );
-    Ok(stretched)
+    Ok(out)
 }
 
 pub fn clear_cache(pdf: &Path) -> Result<()> {
@@ -1173,7 +1165,7 @@ mod tests {
         fs::write(dir.join("a.wav"), [0u8; 100]).unwrap();
         fs::write(dir.join("a.timings"), [0u8; 20]).unwrap();
         let now = std::time::SystemTime::now();
-        let newer = dir.join("b-1.50.wav");
+        let newer = dir.join("b.wav");
         fs::write(&newer, [0u8; 50]).unwrap();
         let old = dir.join("old.wav");
         fs::write(&old, [0u8; 10]).unwrap();
@@ -1476,44 +1468,33 @@ mod tests {
     }
 
     #[test]
+    fn cached_load_removes_old_speed_variants() {
+        let root = temp_root("speed-variants");
+        let key = 0x0123;
+        let (wav, _) = cache_files(&root, key);
+        let variant = root.join(format!("{key:016x}-1.50.wav"));
+        fs::write(&wav, [0u8; 16]).unwrap();
+        fs::write(&variant, [0u8; 16]).unwrap();
+        remove_speed_variants(&root, key);
+        assert!(wav.exists());
+        assert!(!variant.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn speed_one_returns_source_samples() {
         let samples = vec![0.0, 0.5, -0.5];
-        let out = stretched_audio(
-            Path::new("book.pdf"),
-            &[("Hello".into(), 0)],
-            &samples,
-            24_000,
-            1.0,
-        )
-        .unwrap();
+        let out = stretched_audio(&samples, 24_000, 1.0).unwrap();
         assert_eq!(out, samples);
     }
 
     #[test]
-    #[ignore = "manual: needs rubberband"]
     fn rubberband_shortens_audio_at_double_speed() {
-        let dir = std::env::temp_dir().join(format!(
-            "readalong-stretch-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
         let rate = 24_000;
         let samples: Vec<f32> = (0..rate)
             .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / rate as f32).sin() * 0.2)
             .collect();
-        let out = stretched_audio_in(
-            &dir,
-            Path::new("book.pdf"),
-            &[("Hello".into(), 0)],
-            &samples,
-            rate,
-            2.0,
-        )
-        .unwrap();
+        let out = stretched_audio(&samples, rate, 2.0).unwrap();
         assert!(out.len() > 10_000 && out.len() < 14_000, "{}", out.len());
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

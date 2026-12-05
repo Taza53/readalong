@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build ReadAlong.AppImage: binary + WebGPU/ORT libs, espeak-ng and rubberband
-# CLIs, and the trimmed runtime model set. Kokoro-FastAPI is deliberately not
+# Build ReadAlong.AppImage: binary + WebGPU/ORT libs, the espeak-ng CLI,
+# and the trimmed runtime model set. Kokoro-FastAPI is deliberately not
 # packaged — the WebGPU backend is the default and needs no service.
 #
 # Usage: scripts/build-appimage.sh [output.AppImage]
@@ -37,14 +37,14 @@ mkdir -p "$appdir/usr/bin" "$appdir/usr/lib" "$appdir/usr/share/applications" \
   "$appdir/usr/share/readalong/models/pdfium"
 
 install -m755 "$build/readalong" "$appdir/usr/bin/"
-install -m755 "$(command -v espeak-ng)" "$(command -v rubberband)" "$appdir/usr/bin/"
+install -m755 "$(command -v espeak-ng)" "$appdir/usr/bin/"
 
 # Core non-system libs. cp -L: libwebgpu_dawn.so is a symlink into ~/.cache.
 cp -L "$build/libonnxruntime.so" "$build/libwebgpu_dawn.so" \
   "$build/libsherpa-onnx-c-api.so" "$build/libsherpa-onnx-cxx-api.so" "$appdir/usr/lib/"
 
-# The bundled CLIs need their own library closures.
-for tool in espeak-ng rubberband; do
+# The bundled CLI needs its own library closure.
+for tool in espeak-ng; do
   while read -r lib; do cp -L "$lib" "$appdir/usr/lib/"; done < <(ldd "$appdir/usr/bin/$tool" | awk '/=> \// {print $3}')
 done
 cp -r /usr/share/espeak-ng-data "$appdir/usr/lib/espeak-ng-data"

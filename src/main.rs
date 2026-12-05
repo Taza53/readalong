@@ -314,22 +314,10 @@ impl ReadAlong {
     }
 
     fn add_chunk(&mut self, chunk: Book, done: usize, total: usize) {
-        let path = PathBuf::from(&self.path);
-        let sentences: Vec<(String, usize)> = chunk
-            .sentences
-            .iter()
-            .map(|s| (s.text.clone(), s.start_byte))
-            .collect();
         let mut samples = chunk.samples.clone();
         let mut note = String::new();
         if (self.speed - 1.0).abs() >= 0.01 {
-            match voice::stretched_audio(
-                &path,
-                &sentences,
-                &chunk.samples,
-                chunk.sample_rate,
-                self.speed,
-            ) {
+            match voice::stretched_audio(&chunk.samples, chunk.sample_rate, self.speed) {
                 Ok(stretched) => samples = stretched,
                 Err(e) => {
                     note.push_str(" (speed reverted)");
@@ -445,17 +433,9 @@ impl ReadAlong {
                         note.push_str(" (cached)");
                     }
                     if self.book.is_none() {
-                        let path = PathBuf::from(&self.path);
-                        let sentences: Vec<(String, usize)> = book
-                            .sentences
-                            .iter()
-                            .map(|s| (s.text.clone(), s.start_byte))
-                            .collect();
                         let mut samples = book.samples.clone();
                         if (self.speed - 1.0).abs() >= 0.01 {
                             match voice::stretched_audio(
-                                &path,
-                                &sentences,
                                 &book.samples,
                                 book.sample_rate,
                                 self.speed,
@@ -532,28 +512,22 @@ impl ReadAlong {
             return;
         }
         if self.receiver.is_some() {
-            // The book is still growing; stretching now would cache a variant
-            // of the audio that exists so far.
+            // The book is still growing; stretching now would only cover the
+            // audio that exists so far.
             self.pending_speed = Some(speed);
             self.status = format!("Speed {speed}x when the audio is ready");
             return;
         }
         let Some(book) = &self.book else { return };
-        let sentences: Vec<(String, usize)> = book
-            .sentences
-            .iter()
-            .map(|s| (s.text.clone(), s.start_byte))
-            .collect();
-        let path = PathBuf::from(&self.path);
         let (samples, rate) = (book.samples.clone(), book.sample_rate);
-        // Rubber Band processes the whole track in a subprocess: under a
-        // second for a short PDF, tens of seconds for an hour of audio, so it
-        // must not run on the UI thread.
+        // Stretching runs over the whole track in-process: under a second for
+        // a short PDF, tens of seconds for an hour of audio, so it must not run
+        // on the UI thread.
         let (tx, rx) = mpsc::channel();
         self.stretch = Some((speed, rx));
         self.status = format!("Time-stretching audio for {speed}x...");
         std::thread::spawn(move || {
-            let result = voice::stretched_audio(&path, &sentences, &samples, rate, speed)
+            let result = voice::stretched_audio(&samples, rate, speed)
                 .map(|stretched| (stretched, rate))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
