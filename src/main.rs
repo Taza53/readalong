@@ -287,8 +287,9 @@ struct ReadAlong {
     player_loaded: bool,
     playing: bool,
     last_scrolled: Option<usize>,
-    // Karaoke marker slide: (page, rect it left, rect it wants, progress 0..1).
-    hl_anim: Option<(usize, egui::Rect, egui::Rect, f32)>,
+    // Karaoke marker slide: (page, box it left, box it wants, progress 0..1).
+    // Page space, so scrolling carries the marker along with the page.
+    hl_anim: Option<(usize, CharBox, CharBox, f32)>,
     last_width: f32,
     sidebar_open: bool,
     speed: f32,
@@ -801,6 +802,19 @@ fn cluster_range(
         }
     }
     Some(span)
+}
+
+/// Mixes two boxes in page space; the marker slide stays in page space so the
+/// page's scroll offset and scale apply to both ends equally.
+fn slide(from: CharBox, to: CharBox, t: f32) -> CharBox {
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    CharBox {
+        page: to.page,
+        left: mix(from.left, to.left),
+        right: mix(from.right, to.right),
+        bottom: mix(from.bottom, to.bottom),
+        top: mix(from.top, to.top),
+    }
 }
 
 fn union_box(boxes: &[CharBox]) -> Option<CharBox> {
@@ -1565,14 +1579,13 @@ impl eframe::App for ReadAlong {
                                         None => box_rect,
                                     });
                                 }
-                                let mut word_target: Option<egui::Rect> = None;
-                                for b in word_boxes.iter().filter(|b| b.page == page_index) {
-                                    let box_rect = pdf::screen_box(page, *b, rect);
-                                    word_target = Some(match word_target {
-                                        Some(acc) => acc.union(box_rect),
-                                        None => box_rect,
-                                    });
-                                }
+                                let word_target = union_box(
+                                    &word_boxes
+                                        .iter()
+                                        .filter(|b| b.page == page_index)
+                                        .copied()
+                                        .collect::<Vec<_>>(),
+                                );
                                 if let Some(target) = word_target {
                                     // The marker slides to each new word; a
                                     // word that arrives mid-slide takes over
@@ -1582,7 +1595,7 @@ impl eframe::App for ReadAlong {
                                             if page_of == page_index =>
                                         {
                                             let shown =
-                                                from.lerp_towards(&to, progress * (2.0 - progress));
+                                                slide(from, to, progress * (2.0 - progress));
                                             if to != target {
                                                 self.hl_anim =
                                                     Some((page_index, shown, target, 0.0));
@@ -1594,14 +1607,15 @@ impl eframe::App for ReadAlong {
                                             target
                                         }
                                     };
+                                    let box_rect = pdf::screen_box(page, shown, rect);
                                     painter.rect_filled(
-                                        shown.expand2(Vec2::new(3.0, 2.0)),
+                                        box_rect.expand2(Vec2::new(3.0, 2.0)),
                                         3.0,
                                         word_fill,
                                     );
                                     highlighted = Some(match highlighted {
-                                        Some(acc) => acc.union(shown),
-                                        None => shown,
+                                        Some(acc) => acc.union(box_rect),
+                                        None => box_rect,
                                     });
                                 }
                                 if let (Some(clip), Some((_, ink_texture))) =

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::voice::model_dir;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharBox {
     pub page: usize,
     pub left: f32,
