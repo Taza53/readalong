@@ -40,9 +40,10 @@ Type an absolute PDF path or drag a PDF onto the window, then press **Load**.
 Opened PDFs stay in the sidebar library across restarts. Click **clear** beside
 a library entry to delete only that PDF's audio cache; the PDF itself is kept.
 Scanned/image-only PDFs report that no text was found; OCR is not in scope.
-Audio is generated and cached in 150-sentence chunks, so playback can start after
-the first chunk. If forced alignment fails for a sentence, its words get even
-timing across that sentence instead of stalling the document.
+Audio is generated and cached in 50-sentence chunks, and each decode group goes to
+the player as soon as it finishes, so playback starts a few seconds after loading.
+If forced alignment fails for a sentence, its words get even timing across that
+sentence instead of stalling the document.
 
 ## AppImage (self-contained)
 

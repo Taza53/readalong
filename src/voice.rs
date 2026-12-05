@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const CHUNK_SIZE: usize = 150;
+pub const CHUNK_SIZE: usize = 50;
 
 #[derive(Clone)]
 pub struct Book {
