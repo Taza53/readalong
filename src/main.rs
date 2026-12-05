@@ -594,7 +594,11 @@ impl ReadAlong {
 
     fn toggle(&mut self) {
         if self.book.is_none() || self.play_chunks.is_empty() {
-            self.status = "Load a PDF first.".to_string();
+            self.status = if self.receiver.is_some() {
+                "Audio is still generating...".to_string()
+            } else {
+                "Load a PDF first.".to_string()
+            };
             return;
         }
         let Some(player) = &self.player else { return };
@@ -1955,36 +1959,12 @@ mod smoke {
             }],
             text: "Hello world".into(),
             chars: vec![
-                (
-                    0,
-                    1,
-                    CharBox::glyph(0, 10.0, 20.0, 20.0, 30.0),
-                ),
-                (
-                    1,
-                    2,
-                    CharBox::glyph(0, 20.0, 20.0, 30.0, 30.0),
-                ),
-                (
-                    2,
-                    3,
-                    CharBox::glyph(0, 30.0, 20.0, 40.0, 30.0),
-                ),
-                (
-                    3,
-                    4,
-                    CharBox::glyph(0, 40.0, 20.0, 50.0, 30.0),
-                ),
-                (
-                    4,
-                    5,
-                    CharBox::glyph(0, 50.0, 20.0, 60.0, 30.0),
-                ),
-                (
-                    6,
-                    7,
-                    CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0),
-                ),
+                (0, 1, CharBox::glyph(0, 10.0, 20.0, 20.0, 30.0)),
+                (1, 2, CharBox::glyph(0, 20.0, 20.0, 30.0, 30.0)),
+                (2, 3, CharBox::glyph(0, 30.0, 20.0, 40.0, 30.0)),
+                (3, 4, CharBox::glyph(0, 40.0, 20.0, 50.0, 30.0)),
+                (4, 5, CharBox::glyph(0, 50.0, 20.0, 60.0, 30.0)),
+                (6, 7, CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0)),
             ],
         };
         assert_eq!(doc.boxes(6, 11).len(), 1);
@@ -2004,11 +1984,7 @@ mod smoke {
                 rotation: 0,
             }],
             text: "Hello world".into(),
-            chars: vec![(
-                6,
-                7,
-                CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0),
-            )],
+            chars: vec![(6, 7, CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0))],
         };
         let book = Book {
             sentences: vec![TimedSentence {

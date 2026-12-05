@@ -281,18 +281,26 @@ impl Tts {
         }
     }
 
-    fn synthesize_batch(&mut self, sentences: &[(String, Vec<i32>)]) -> Result<Vec<Vec<f32>>> {
+    /// Synthesizes each group, handing its audio to `on_ready` as soon as it is
+    /// finished so playback can start before the rest of the chunk is decoded.
+    fn synthesize_stream(
+        &mut self,
+        sentences: &[(String, Vec<i32>)],
+        mut on_ready: impl FnMut(usize, &[f32]),
+    ) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Sherpa(_) => {
                 let mut out = Vec::with_capacity(sentences.len());
-                for (text, phonemes) in sentences {
-                    out.push(self.synthesize(text, phonemes.clone())?.0);
+                for (index, (text, phonemes)) in sentences.iter().enumerate() {
+                    let (samples, _) = self.synthesize(text, phonemes.clone())?;
+                    on_ready(index, &samples);
+                    out.push(samples);
                 }
                 Ok(out)
             }
             Self::WebGpu(tts) => {
                 let phonemes: Vec<Vec<i32>> = sentences.iter().map(|(_, p)| p.clone()).collect();
-                tts.synthesize_batch(&phonemes)
+                tts.synthesize_stream(&phonemes, on_ready)
             }
         }
     }
@@ -501,28 +509,16 @@ fn synthesize_chunk(
         })
         .collect();
 
-    // One batch per chunk keeps the four CPU encoders ahead of the WebGPU
-    // decoder. Calling synthesize_batch per group would leave it with a single
-    // item, so encoding and decoding would run one at a time.
+    // One streamed batch per chunk keeps the four CPU encoders ahead of the WebGPU
+    // decoder, while each group goes to the player as soon as it is aligned.
+    // Decoding runs several times faster than playback, so audio can start after
+    // the first group instead of after the whole chunk.
+    let align_before = *align_time;
+    let tail_before = *tail_time;
     let synth_started = std::time::Instant::now();
-    let synthesized: Vec<Vec<f32>> = if let Some(tts) = tts.as_deref_mut() {
-        tts.synthesize_batch(&merged)
-            .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?
-    } else {
-        merged
-            .iter()
-            .enumerate()
-            .map(|(n, (text, _))| {
-                synthesize_fastapi(text).with_context(|| {
-                    format!("FastAPI failed on sentence {}", first_done + groups[n][0])
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-    *tts_time += synth_started.elapsed();
-
-    for (g, (group, mut samples)) in groups.iter().zip(synthesized).enumerate() {
-        let duration = samples.len() as f32 / rate as f32;
+    let mut handle = |index: usize, audio: &[f32]| {
+        let group = &groups[index];
+        let duration = audio.len() as f32 / rate as f32;
 
         let align_started = std::time::Instant::now();
         let mut spans = Vec::new();
@@ -547,7 +543,7 @@ fn synthesize_chunk(
             .collect::<Vec<_>>()
             .join(" ");
         let stream = aligner.create_stream();
-        stream.accept_waveform(rate as i32, &samples);
+        stream.accept_waveform(rate as i32, audio);
         let intervals = match aligner.compute(&stream, &align_text) {
             Some(result) => result
                 .tiers
@@ -556,7 +552,7 @@ fn synthesize_chunk(
                 .map(|tier| tier.intervals)
                 .unwrap_or_default(),
             None => {
-                let snippet: String = merged[g].0.chars().take(60).collect();
+                let snippet: String = merged[index].0.chars().take(60).collect();
                 eprintln!(
                     "Forced alignment failed in chunk at {} ({snippet}); using even word timing",
                     first_done + group[0]
@@ -598,10 +594,39 @@ fn synthesize_chunk(
                 total,
             });
         }
+        let first_sentence = chunk.sentences.len() - group.len();
+        emit(PrepareEvent::Chunk {
+            book: Book {
+                sentences: chunk.sentences[first_sentence..].to_vec(),
+                samples: audio.to_vec(),
+                sample_rate: rate,
+                duration,
+                cached: false,
+            },
+            done: first_done + group[group.len() - 1] + 1,
+            total,
+        });
         chunk.duration += duration;
-        chunk.samples.append(&mut samples);
+        chunk.samples.extend_from_slice(audio);
         *tail_time += tail_started.elapsed();
+    };
+    if let Some(tts) = tts.as_deref_mut() {
+        tts.synthesize_stream(&merged, |index, audio| handle(index, audio))
+            .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?;
+    } else {
+        for (n, (text, _)) in merged.iter().enumerate() {
+            let samples = synthesize_fastapi(text).with_context(|| {
+                format!("FastAPI failed on sentence {}", first_done + groups[n][0])
+            })?;
+            handle(n, &samples);
+        }
     }
+    // The batch carries alignment and hand-over with it, so only the part outside
+    // those counts as model time.
+    *tts_time += synth_started
+        .elapsed()
+        .saturating_sub(*align_time - align_before)
+        .saturating_sub(*tail_time - tail_before);
     Ok(chunk)
 }
 
@@ -664,11 +689,6 @@ pub fn prepare(
             &mut emit,
         )?;
         done += chunk.sentences.len();
-        emit(PrepareEvent::Chunk {
-            book: chunk.clone(),
-            done,
-            total,
-        });
         let save_pdf = pdf.to_path_buf();
         let save_sentences = chunk_sentences.to_vec();
         let save_chunk = chunk.clone();

@@ -511,8 +511,13 @@ impl Kokoro {
     }
 
     /// Synthesizes several sentences, keeping four CPU encodes ahead of the GPU
-    /// decoder.
-    pub fn synthesize_batch(&mut self, sentences: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+    /// decoder. Hands each sentence's finished audio to `on_ready` the moment it
+    /// is decoded, so playback can start before the rest of the batch is done.
+    pub fn synthesize_stream(
+        &mut self,
+        sentences: &[Vec<i32>],
+        mut on_ready: impl FnMut(usize, &[f32]),
+    ) -> Result<Vec<Vec<f32>>> {
         let mut items: Vec<(usize, Vec<i64>, usize)> = Vec::new();
         for (index, phonemes) in sentences.iter().enumerate() {
             let tokens = map_tokens(&self.vocab, phonemes);
@@ -524,6 +529,12 @@ impl Kokoro {
         let mut out = vec![Vec::new(); sentences.len()];
         if items.is_empty() {
             return Ok(out);
+        }
+        // Last decode call per sentence: its audio is complete there.
+        let mut last = vec![items.len(); sentences.len()];
+        let mut fired = vec![false; sentences.len()];
+        for (i, (sentence, _, _)) in items.iter().enumerate() {
+            last[*sentence] = i;
         }
         let prefetch = encoder_count().min(items.len());
         let mut pending = BTreeMap::new();
@@ -539,11 +550,20 @@ impl Kokoro {
             if next < items.len() {
                 self.request(next, &items[next].1, items[next].2)?;
             }
+            if i == last[*sentence] {
+                let started = Instant::now();
+                low_pass(&mut out[*sentence], FILTER_HZ);
+                record(&FILTER_NS, &FILTER_CALLS, started);
+                fired[*sentence] = true;
+                on_ready(*sentence, &out[*sentence]);
+            }
         }
-        for samples in &mut out {
-            let started = Instant::now();
-            low_pass(samples, FILTER_HZ);
-            record(&FILTER_NS, &FILTER_CALLS, started);
+        // Input that maps to no tokens decodes nothing: still report it, so every
+        // sentence reaches the caller.
+        for (index, samples) in out.iter().enumerate() {
+            if !fired[index] {
+                on_ready(index, samples);
+            }
         }
         Ok(out)
     }
@@ -579,7 +599,7 @@ mod tests {
             for _ in 0..3 {
                 let phonemes = vec![phoneme; tokens];
                 let started = std::time::Instant::now();
-                let out = kokoro.synthesize_batch(&[phonemes]).unwrap();
+                let out = kokoro.synthesize_stream(&[phonemes], |_, _| {}).unwrap();
                 eprintln!(
                     "size {} -> {:?} for {} s audio",
                     tokens,
