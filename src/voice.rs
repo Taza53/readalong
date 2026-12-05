@@ -476,43 +476,60 @@ fn synthesize_chunk(
         1
     };
     let counts: Vec<usize> = items.iter().map(|(_, phonemes)| phonemes.len()).collect();
-    for group in decode_groups(&counts, target) {
-        let merged_text = if group.len() == 1 {
-            sentences[group[0]].0.clone()
-        } else {
-            group
-                .iter()
-                .map(|&i| sentences[i].0.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let mut merged_phonemes = Vec::new();
-        for (n, &i) in group.iter().enumerate() {
-            if n > 0 {
-                merged_phonemes.push(' ' as i32);
+    let groups = decode_groups(&counts, target);
+    let merged: Vec<(String, Vec<i32>)> = groups
+        .iter()
+        .map(|group| {
+            let text = if group.len() == 1 {
+                sentences[group[0]].0.clone()
+            } else {
+                group
+                    .iter()
+                    .map(|&i| sentences[i].0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let mut phonemes = Vec::new();
+            for (n, &i) in group.iter().enumerate() {
+                if n > 0 {
+                    phonemes.push(' ' as i32);
+                }
+                if let Some((_, stream)) = items.get(i) {
+                    phonemes.extend_from_slice(stream);
+                }
             }
-            if let Some((_, phonemes)) = items.get(i) {
-                merged_phonemes.extend_from_slice(phonemes);
-            }
-        }
+            (text, phonemes)
+        })
+        .collect();
 
-        let synth_started = std::time::Instant::now();
-        let mut samples = if let Some(tts) = tts.as_deref_mut() {
-            tts.synthesize_batch(&[(merged_text.clone(), merged_phonemes)])
-                .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?
-                .remove(0)
-        } else {
-            synthesize_fastapi(&merged_text)
-                .with_context(|| format!("FastAPI failed on sentence {}", first_done + group[0]))?
-        };
-        *tts_time += synth_started.elapsed();
+    // One batch per chunk keeps the four CPU encoders ahead of the WebGPU
+    // decoder. Calling synthesize_batch per group would leave it with a single
+    // item, so encoding and decoding would run one at a time.
+    let synth_started = std::time::Instant::now();
+    let synthesized: Vec<Vec<f32>> = if let Some(tts) = tts.as_deref_mut() {
+        tts.synthesize_batch(&merged)
+            .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?
+    } else {
+        merged
+            .iter()
+            .enumerate()
+            .map(|(n, (text, _))| {
+                synthesize_fastapi(text).with_context(|| {
+                    format!("FastAPI failed on sentence {}", first_done + groups[n][0])
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    *tts_time += synth_started.elapsed();
+
+    for (g, (group, mut samples)) in groups.iter().zip(synthesized).enumerate() {
         let duration = samples.len() as f32 / rate as f32;
 
         let align_started = std::time::Instant::now();
         let mut spans = Vec::new();
         let mut spoken = Vec::new();
         let mut counts = Vec::new();
-        for &i in &group {
+        for &i in group {
             let text = &sentences[i].0;
             let offset = spans.len();
             spoken.extend(
@@ -540,7 +557,7 @@ fn synthesize_chunk(
                 .map(|tier| tier.intervals)
                 .unwrap_or_default(),
             None => {
-                let snippet: String = merged_text.chars().take(60).collect();
+                let snippet: String = merged[g].0.chars().take(60).collect();
                 eprintln!(
                     "Forced alignment failed in chunk at {} ({snippet}); using even word timing",
                     first_done + group[0]
