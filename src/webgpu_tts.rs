@@ -127,7 +127,7 @@ fn record(
     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// WebGPU is the default backend; only `READALONG_TTS=fastapi` or `cpu` opt out.
+/// WebGPU is the default backend; `READALONG_TTS=cpu` opts out.
 pub fn enabled() -> bool {
     matches!(
         std::env::var("READALONG_TTS").ok().as_deref(),

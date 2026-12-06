@@ -9,10 +9,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 pub const CHUNK_SIZE: usize = 50;
 
@@ -81,176 +79,6 @@ fn require(dir: &Path, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn json_quote(value: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn fastapi_enabled() -> bool {
-    std::env::var("READALONG_TTS").ok().as_deref() == Some("fastapi")
-}
-
-fn fastapi_url() -> String {
-    std::env::var("READALONG_FASTAPI_URL").unwrap_or_else(|_| "http://127.0.0.1:8880".to_string())
-}
-
-fn synthesize_fastapi(text: &str) -> Result<Vec<f32>> {
-    let url = fastapi_url();
-    let body = format!(
-        "{{\"model\":\"kokoro\",\"voice\":\"af_heart\",\"response_format\":\"pcm\",\"stream\":false,\"normalization_options\":{{\"normalize\":false}},\"input\":{}}}",
-        json_quote(text)
-    );
-    let response = ureq::post(&format!("{url}/v1/audio/speech"))
-        .set("Content-Type", "application/json")
-        .send_string(&body)
-        .with_context(|| {
-            format!("Kokoro-FastAPI unreachable at {url}; start scripts/start-fastapi.sh")
-        })?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .context("Could not read PCM audio from Kokoro-FastAPI")?;
-    ensure!(bytes.len() % 2 == 0, "PCM audio has an odd byte count");
-    Ok(bytes
-        .chunks_exact(2)
-        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
-        .collect())
-}
-
-fn fastapi_healthy(url: &str) -> bool {
-    ureq::get(&format!("{url}/health"))
-        .timeout(Duration::from_millis(500))
-        .call()
-        .is_ok()
-}
-
-fn fastapi_script() -> PathBuf {
-    std::env::var_os("READALONG_FASTAPI_SCRIPT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/start-fastapi.sh")
-        })
-}
-
-fn fastapi_port(url: &str) -> Option<String> {
-    let authority = url.split("://").nth(1)?.split('/').next()?;
-    let (_, port) = authority.rsplit_once(':')?;
-    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then(|| port.to_string())
-}
-
-fn wait_for_fastapi(url: &str, child: &mut Child, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if fastapi_healthy(url) {
-            return Ok(());
-        }
-        if let Some(status) = child.try_wait()? {
-            return Err(anyhow!(
-                "Kokoro-FastAPI launcher exited before becoming healthy: {status}"
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(anyhow!(
-                "Kokoro-FastAPI did not become healthy within {:?}",
-                timeout
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn ensure_fastapi() -> Result<()> {
-    if !fastapi_enabled() {
-        return Ok(());
-    }
-    let url = fastapi_url();
-    if fastapi_healthy(&url) {
-        return Ok(());
-    }
-
-    let pidfile = data_dir().join("fastapi.pid");
-    if let Ok(pid) = fs::read_to_string(&pidfile) {
-        let pid = pid.trim();
-        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if is_fastapi_pid(pid, &cmdline) {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while Instant::now() < deadline {
-                if fastapi_healthy(&url) {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            return Err(anyhow!(
-                "Kokoro-FastAPI launcher is running but {url} is not healthy"
-            ));
-        }
-        let _ = fs::remove_file(&pidfile);
-    }
-
-    let script = fastapi_script();
-    ensure!(
-        script.is_file(),
-        "Kokoro-FastAPI launcher not found at {}; set READALONG_FASTAPI_SCRIPT",
-        script.display()
-    );
-    let mut command = Command::new("bash");
-    command
-        .arg(&script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    if let Some(port) = fastapi_port(&url) {
-        command.env("PORT", port);
-    }
-    eprintln!("Starting Kokoro-FastAPI at {url}");
-    let mut child = command
-        .spawn()
-        .context("Could not start Kokoro-FastAPI launcher")?;
-    if let Err(e) = wait_for_fastapi(&url, &mut child, Duration::from_secs(60)) {
-        let _ = child.kill();
-        return Err(e);
-    }
-    Ok(())
-}
-
-pub fn stop_fastapi() {
-    if !fastapi_enabled() {
-        return;
-    }
-    let pidfile = data_dir().join("fastapi.pid");
-    let Ok(pid) = fs::read_to_string(&pidfile) else {
-        return;
-    };
-    let pid = pid.trim();
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    if !is_fastapi_pid(pid, &cmdline) {
-        let _ = fs::remove_file(&pidfile);
-        return;
-    }
-    let _ = Command::new("kill").arg("-TERM").arg(pid).status();
-    let _ = fs::remove_file(&pidfile);
-}
-
-fn is_fastapi_pid(pid: &str, cmdline: &[u8]) -> bool {
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let cmdline = String::from_utf8_lossy(cmdline).replace('\0', " ");
-    cmdline.contains("start-fastapi.sh") || cmdline.contains("uvicorn api.src.main:app")
-}
-
 enum Tts {
     Sherpa(OfflineTts),
     WebGpu(Box<crate::webgpu_tts::Kokoro>),
@@ -308,7 +136,7 @@ impl Tts {
 
 struct Resources {
     phonemizer: Phonemizer,
-    tts: Option<Tts>,
+    tts: Tts,
     aligner: ForcedAligner,
 }
 
@@ -316,9 +144,9 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let dir = model_dir();
     let kokoro = dir.join("kokoro-multi-lang-v1_1");
     let fa = dir.join("english-mfa-v3.1.0");
-    // The phoneme stream must match the model built below: WebGPU and
-    // Kokoro-FastAPI run the v1.0 model, the CPU fallback the multi-lang one.
-    let scheme = if fastapi_enabled() || crate::webgpu_tts::enabled() {
+    // The phoneme stream must match the model built below: WebGPU runs the
+    // v1.0 model, the CPU fallback the multi-lang one.
+    let scheme = if crate::webgpu_tts::enabled() {
         Scheme::KokoroV1_0
     } else {
         Scheme::MultiLang
@@ -339,14 +167,12 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
     let lexicon = fa.join("lexicon-readalong.txt");
     phonemizer.augment_mfa_lexicon(&fa.join("lexicon.txt"), &lexicon, &overrides)?;
 
-    let tts = if fastapi_enabled() {
-        None
-    } else if crate::webgpu_tts::enabled() {
+    let tts = if crate::webgpu_tts::enabled() {
         let started = std::time::Instant::now();
         let tts = crate::webgpu_tts::Kokoro::load(&dir.join("kokoro-v1_0-onnx"))
             .context("Could not create Kokoro WebGPU TTS")?;
         eprintln!("tts create: {:?}", started.elapsed());
-        Some(Tts::WebGpu(Box::new(tts)))
+        Tts::WebGpu(Box::new(tts))
     } else {
         let tts_config = OfflineTtsConfig {
             model: sherpa_onnx::OfflineTtsModelConfig {
@@ -383,7 +209,7 @@ fn create_resources(sentences: &[(String, usize)]) -> Result<Resources> {
         let tts_create = std::time::Instant::now();
         let tts = OfflineTts::create(&tts_config).context("Could not create Kokoro TTS")?;
         eprintln!("tts create: {:?}", tts_create.elapsed());
-        Some(Tts::Sherpa(tts))
+        Tts::Sherpa(tts)
     };
 
     let fa_config = ForcedAlignerConfig {
@@ -446,7 +272,7 @@ fn synthesize_chunk(
     total: usize,
     base_duration: f32,
     phonemizer: &mut Phonemizer,
-    mut tts: Option<&mut Tts>,
+    tts: &mut Tts,
     aligner: &ForcedAligner,
     tts_time: &mut std::time::Duration,
     phon_time: &mut std::time::Duration,
@@ -457,7 +283,7 @@ fn synthesize_chunk(
     let mut chunk = Book {
         sentences: Vec::new(),
         samples: Vec::new(),
-        sample_rate: tts.as_deref().map_or(24_000, Tts::sample_rate),
+        sample_rate: tts.sample_rate(),
         duration: 0.0,
         cached: false,
     };
@@ -465,21 +291,17 @@ fn synthesize_chunk(
     // Phonemizing is CPU work (espeak-ng calls), so it is timed apart from the
     // model work: it is the part that can overlap with the GPU decoder.
     let phon_started = std::time::Instant::now();
-    let items: Vec<(String, Vec<i32>)> = if tts.is_some() {
-        sentences
-            .iter()
-            .map(|(text, _)| (text.clone(), phonemizer.phonemes(text)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let items: Vec<(String, Vec<i32>)> = sentences
+        .iter()
+        .map(|(text, _)| (text.clone(), phonemizer.phonemes(text)))
+        .collect();
     *phon_time += phon_started.elapsed();
-    let rate = tts.as_deref().map_or(24_000, Tts::sample_rate);
+    let rate = tts.sample_rate();
 
     // WebGPU decode calls producing ~120-150 tokens are ~2x cheaper per audio
     // second than one call per sentence. Group consecutive sentences until they
-    // fill that window; CPU and FastAPI keep one call per sentence.
-    let target = if matches!(tts.as_deref(), Some(Tts::WebGpu(_))) {
+    // fill that window; CPU keeps one call per sentence.
+    let target = if matches!(tts, Tts::WebGpu(_)) {
         130
     } else {
         1
@@ -612,17 +434,8 @@ fn synthesize_chunk(
         chunk.samples.extend_from_slice(audio);
         *tail_time += tail_started.elapsed();
     };
-    if let Some(tts) = tts.as_deref_mut() {
-        tts.synthesize_stream(&merged, |index, audio| handle(index, audio))
-            .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?;
-    } else {
-        for (n, (text, _)) in merged.iter().enumerate() {
-            let samples = synthesize_fastapi(text).with_context(|| {
-                format!("FastAPI failed on sentence {}", first_done + groups[n][0])
-            })?;
-            handle(n, &samples);
-        }
-    }
+    tts.synthesize_stream(&merged, |index, audio| handle(index, audio))
+        .with_context(|| format!("Kokoro failed in chunk starting at {}", first_done))?;
     // The batch carries alignment and hand-over with it, so only the part outside
     // those counts as model time.
     *tts_time += synth_started
@@ -671,7 +484,6 @@ pub fn prepare(
             continue;
         }
 
-        ensure_fastapi()?;
         if resources.is_none() {
             resources = Some(create_resources(sentences)?);
         }
@@ -682,7 +494,7 @@ pub fn prepare(
             total,
             book.duration,
             &mut res.phonemizer,
-            res.tts.as_mut(),
+            &mut res.tts,
             &res.aligner,
             &mut tts_time,
             &mut phon_time,
@@ -746,9 +558,7 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     }
     pdf_id(pdf).hash(&mut hasher);
     // Audio differs per backend, so never reuse one backend's cache for another.
-    if fastapi_enabled() {
-        "kokoro-fastapi-af_heart".hash(&mut hasher);
-    } else if crate::webgpu_tts::enabled() {
+    if crate::webgpu_tts::enabled() {
         crate::webgpu_tts::identity().hash(&mut hasher);
     } else {
         // "-ws2": this stream separates words with the space token and spells
@@ -1129,6 +939,7 @@ fn fill(words: &mut [TimedWord], from: f32, to: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -1264,24 +1075,6 @@ mod tests {
         );
         assert_eq!((words[1].start, words[1].end), (0.3, 0.7));
         assert_eq!((words[2].start, words[2].end), (0.7, 1.0));
-    }
-
-    #[test]
-    fn only_stops_the_readalong_fastapi_launcher() {
-        let launcher = b"/bin/bash\0scripts/start-fastapi.sh\0";
-        let uvicorn = b"python\0-m\0uvicorn\0api.src.main:app\0";
-        assert!(is_fastapi_pid("1234", launcher));
-        assert!(is_fastapi_pid("1234", uvicorn));
-        assert!(!is_fastapi_pid("1234", b"python\0-m\0http.server\0"));
-        assert!(!is_fastapi_pid("12x4", launcher));
-        assert!(!is_fastapi_pid("", launcher));
-    }
-
-    #[test]
-    fn reads_fastapi_port_from_url() {
-        assert_eq!(fastapi_port("http://127.0.0.1:8880"), Some("8880".into()));
-        assert_eq!(fastapi_port("http://127.0.0.1:9000/"), Some("9000".into()));
-        assert_eq!(fastapi_port("http://127.0.0.1"), None);
     }
 
     #[test]

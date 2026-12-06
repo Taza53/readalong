@@ -3,8 +3,8 @@
 Local, offline read-along for text-based PDFs. Pages are rendered by PDFium
 exactly as imported, with translucent sentence/word overlays at glyph positions.
 Kokoro 82M generates the speech through ONNX Runtime's WebGPU backend by
-default (Dawn to Vulkan, fp32); Kokoro-FastAPI is available via
-`READALONG_TTS=fastapi` and sherpa-onnx CPU via `READALONG_TTS=cpu`. espeak-ng
+default (Dawn to Vulkan, fp32); sherpa-onnx CPU is available via
+`READALONG_TTS=cpu`. espeak-ng
 supplies
 pronunciations for words missing from Kokoro's lexicon (including words whose MFA
 entry has bad IPA), and MFA provides true word-level forced alignment. No word
@@ -55,27 +55,12 @@ Bundles the binary, the ONNX Runtime WebGPU/Dawn and sherpa-alignment libraries,
 the `espeak-ng` CLI with its library closure, and the trimmed
 model set the app actually loads (encoder/decoder ONNX, tokenizer, voice pack,
 lexicons, MFA aligner, pdfium). The unpatched model variants and the sherpa
-multi-lang ONNX are never loaded and stay out. Kokoro-FastAPI is not packaged;
-the WebGPU backend is the default and needs no service. On first launch the
+multi-lang ONNX are never loaded and stay out. The WebGPU backend needs no
+service. On first launch the
 AppRun script links the bundled read-only models into
 `~/.local/share/readalong/models` and copies the MFA dir there, because the
 aligner lexicon is written next to it. Requires `scripts/setup-models.sh` to have
 run once on this machine (the models are copied from it, not downloaded).
-
-## GPU speech with Kokoro-FastAPI (opt-in)
-
-```sh
-READALONG_TTS=fastapi cargo run --release -- /path/to/book.pdf
-```
-
-When a sentence needs synthesis, ReadAlong starts `scripts/start-fastapi.sh` if
-the service is not already healthy, and stops its launcher on exit.
-`READALONG_FASTAPI_URL` overrides `http://127.0.0.1:8880`. Alignment, caching and
-speed control are unchanged, but audio is cached separately per backend.
-
-The prebuilt ROCm container is not used: its PyTorch 2.8/ROCm 6.4 runtime crashes
-on ROCm 7.2 hosts. `scripts/start-fastapi.sh` runs the source install with
-`torch 2.14.1+rocm7.2` from `~/.local/share/readalong/kokoro-fastapi`.
 
 ## ONNX speech with WebGPU (default)
 
@@ -89,8 +74,8 @@ is fetched by Cargo and needs no ROCm runtime. Setup grafts two
 `ConvTranspose→Conv` subgraphs from `safwan-o/Kokoro-82M-split-ONNX` onto the
 unpatched `onnx-community` decoder — the split graph's replacement STFT adds a
 9.6 kHz hum, so only the convolutions are borrowed. The voice is `af_heart`, and
-a gentle 6 kHz low-pass keeps the vocoder's top end in line with FastAPI. This
-path is faster than both FastAPI and the sherpa CPU backend here. The fp16 ONNX
+a gentle 6 kHz low-pass tames the vocoder's top end. This path is faster than
+the sherpa CPU backend here. The fp16 ONNX
 models are deliberately not used: with the
 real STFT they produce non-finite audio on WebGPU, and the split fp16 graph
 replaces that STFT with a version that adds a 9.6 kHz hum.

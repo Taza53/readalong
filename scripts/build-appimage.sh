@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Build ReadAlong.AppImage: binary + WebGPU/ORT libs, the espeak-ng CLI,
-# and the trimmed runtime model set. Kokoro-FastAPI is deliberately not
-# packaged — the WebGPU backend is the default and needs no service.
+# and the trimmed runtime model set. The WebGPU backend needs no service.
 #
 # Usage: scripts/build-appimage.sh [output.AppImage]
 set -euo pipefail

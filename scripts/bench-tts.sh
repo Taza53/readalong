@@ -2,15 +2,15 @@
 # Cross-branch synthesis benchmark that records GPU load, so every number can be
 # read as "the discrete GPU was free" or "something else was using it".
 #
-#   scripts/bench-tts.sh                                  # 4 configs x 2 runs, 160 sentences
+#   scripts/bench-tts.sh                                  # 2 configs x 2 runs, 160 sentences
 #   scripts/bench-tts.sh --runs 3
 #   scripts/bench-tts.sh --sentences 40                   # quick plumbing check
 #   scripts/bench-tts.sh --configs "multi-gpu|webgpu"
 #   scripts/bench-tts.sh --force                          # run with the GPU busy
 #
 # Each branch is built once into its own binary, then run against one shared text
-# corpus so the input is byte-identical between branches. `webgpu` and `fastapi`
-# both want the discrete GPU, so runs never overlap.
+# corpus so the input is byte-identical between branches. WebGPU wants the
+# discrete GPU, so runs never overlap.
 # Leaves the repo on the branch it started on. Needs a clean tree.
 set -euo pipefail
 
@@ -22,7 +22,7 @@ PDF="$REPO/mst374-handbook.pdf"
 SENTENCES=160
 IDLE_LIMIT=10
 FORCE=0
-CONFIGS="enc-improvments|webgpu enc-improvments|fastapi ui-improvement|webgpu ui-improvement|fastapi"
+CONFIGS="enc-improvments|webgpu ui-improvement|webgpu"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -49,20 +49,14 @@ done
 
 restore() {
   git -C "$REPO" checkout "$ORIG" >/dev/null 2>&1
-  pid=$(cat "$WORK/data/readalong/fastapi.pid" 2>/dev/null || true)
-  [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null || true
 }
 trap restore EXIT
 
-export SHERPA_ONNX_LIB_DIR=${SHERPA_ONNX_LIB_DIR:-/tmp/opencode/sherpa/lib}
-export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
 # One isolated data dir so nothing replays from the real audio cache, while the
-# models and the FastAPI service are the shared installed ones.
+# models are the shared installed ones.
 rm -rf "$WORK"
 mkdir -p "$WORK/data/readalong" "$WORK/run/benches"
 ln -s "$DATA/readalong/models" "$WORK/data/readalong/models"
-[ -d "$DATA/readalong/kokoro-fastapi" ] && ln -s "$DATA/readalong/kokoro-fastapi" "$WORK/data/readalong/kokoro-fastapi" || true
 
 if [ ! -f "$PDF" ]; then
   echo "no corpus source at $PDF (use --pdf)" >&2
@@ -151,8 +145,8 @@ for config in $CONFIGS; do
   bin="$WORK/bench-$branch"
   for run in $(seq 1 "$RUNS"); do
     rm -rf "$WORK/data/readalong/cache"
-    # A run only counts if the GPU was free when it started; the previous run's
-    # FastAPI server can still be draining VRAM, so wait rather than give up.
+    # A run only counts if the GPU was free when it started; the previous run
+    # can still be draining VRAM, so wait rather than give up.
     busy=0
     for attempt in 1 2 3 4 5 6; do
       sample "$WORK/ambient.csv" 3
@@ -179,7 +173,7 @@ for config in $CONFIGS; do
     fi
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
-    row=$(printf '%s\n' "$out" | grep -E '^(webgpu|fastapi|cpu),' | tail -1)
+    row=$(printf '%s\n' "$out" | grep -E '^(webgpu|cpu),' | tail -1)
     wall=$(printf '%s' "$row" | cut -d, -f11)
     audio=$(printf '%s' "$row" | cut -d, -f3)
     sents=$(printf '%s' "$row" | cut -d, -f2)

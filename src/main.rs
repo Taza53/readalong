@@ -1074,10 +1074,6 @@ fn glyph_button(ui: &mut egui::Ui, glyph: Glyph, color: Color32) -> egui::Respon
 }
 
 impl eframe::App for ReadAlong {
-    fn on_exit(&mut self) {
-        voice::stop_fastapi();
-    }
-
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(path) = ctx.input(|i| {
             i.raw

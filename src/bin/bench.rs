@@ -25,10 +25,10 @@ fn main() -> anyhow::Result<()> {
         offset += line.len() + 1;
     }
 
-    let backend = match std::env::var("READALONG_TTS").ok().as_deref() {
-        Some("cpu") => "cpu",
-        Some("fastapi") => "fastapi",
-        _ => "webgpu",
+    let backend = if std::env::var("READALONG_TTS").ok().as_deref() == Some("cpu") {
+        "cpu"
+    } else {
+        "webgpu"
     };
     let started = Instant::now();
     // prepare() keeps no audio: it hands each group over as an event.
@@ -71,6 +71,5 @@ fn main() -> anyhow::Result<()> {
         book.samples.len(),
         book.sample_rate
     );
-    voice::stop_fastapi();
     Ok(())
 }

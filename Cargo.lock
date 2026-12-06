@@ -3557,7 +3557,6 @@ dependencies = [
  "rubberband",
  "serde_json",
  "sherpa-onnx",
- "ureq 2.12.1",
 ]
 
 [[package]]
