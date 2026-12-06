@@ -23,6 +23,7 @@ need "$models/kokoro-v1_0-onnx/voices/af_heart.bin"
 need "$models/kokoro-multi-lang-v1_1/tokens.txt"
 need "$models/kokoro-multi-lang-v1_1/lexicon-us-en.txt"
 need "$models/english-mfa-v3.1.0/lexicon.txt"
+need "$models/lexicon-en-us.txt"
 need "$models/pdfium/libpdfium.so"
 
 cargo build --release --bin readalong
@@ -56,6 +57,8 @@ cp "$models/kokoro-v1_0-onnx/tokenizer.json" "$appdir/usr/share/readalong/models
 cp "$models/kokoro-v1_0-onnx/voices/af_heart.bin" "$appdir/usr/share/readalong/models/kokoro-v1_0-onnx/voices/"
 cp "$models/kokoro-multi-lang-v1_1/tokens.txt" "$models/kokoro-multi-lang-v1_1/lexicon-us-en.txt" \
   "$appdir/usr/share/readalong/models/kokoro-multi-lang-v1_1/"
+# The v1.0 scheme reads this one, and it sits at the models root, not in a subdir.
+cp "$models/lexicon-en-us.txt" "$appdir/usr/share/readalong/models/"
 cp -r "$models/english-mfa-v3.1.0/." "$appdir/usr/share/readalong/models/english-mfa-v3.1.0/"
 cp -r "$models/pdfium/." "$appdir/usr/share/readalong/models/pdfium/"
 
@@ -103,6 +106,7 @@ link() { # link <bundled-path> <relative-target>: models the app only reads
 link "$here/usr/share/readalong/models/kokoro-v1_0-onnx" kokoro-v1_0-onnx
 link "$here/usr/share/readalong/models/kokoro-multi-lang-v1_1" kokoro-multi-lang-v1_1
 link "$here/usr/share/readalong/models/pdfium" pdfium
+link "$here/usr/share/readalong/models/lexicon-en-us.txt" lexicon-en-us.txt
 # The aligner lexicon is written next to the MFA model, so it needs a writable copy.
 [[ -d "$models/english-mfa-v3.1.0" ]] || cp -r "$here/usr/share/readalong/models/english-mfa-v3.1.0" "$models/"
 
