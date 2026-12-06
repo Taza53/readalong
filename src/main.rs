@@ -42,28 +42,43 @@ const SENTENCE_HL: Color32 = Color32::from_rgb(222, 224, 255);
 const WORD_HL: Color32 = Color32::from_rgb(172, 174, 254);
 const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LibraryEntry {
+    path: PathBuf,
+    category: Option<String>,
+}
+
 fn library_path() -> PathBuf {
     voice::data_dir().join("library.txt")
 }
 
-fn load_library() -> Vec<PathBuf> {
+fn load_library() -> Vec<LibraryEntry> {
     load_library_from(&library_path())
 }
 
-fn load_library_from(path: &Path) -> Vec<PathBuf> {
+fn load_library_from(path: &Path) -> Vec<LibraryEntry> {
     fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(PathBuf::from)
+        .map(|line| match line.split_once('\t') {
+            Some((category, path)) => LibraryEntry {
+                path: PathBuf::from(path),
+                category: (!category.is_empty()).then(|| category.to_string()),
+            },
+            None => LibraryEntry {
+                path: PathBuf::from(line),
+                category: None,
+            },
+        })
         .collect()
 }
 
-fn save_library(library: &[PathBuf]) {
+fn save_library(library: &[LibraryEntry]) {
     save_library_to(&library_path(), library);
 }
 
-fn save_library_to(path: &Path, library: &[PathBuf]) {
+fn save_library_to(path: &Path, library: &[LibraryEntry]) {
     if let Some(parent) = path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             eprintln!("Could not create app data directory: {e}");
@@ -72,7 +87,10 @@ fn save_library_to(path: &Path, library: &[PathBuf]) {
     }
     let text = library
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|entry| match &entry.category {
+            Some(category) => format!("{}\t{}", category, entry.path.to_string_lossy()),
+            None => entry.path.to_string_lossy().into_owned(),
+        })
         .collect::<Vec<_>>()
         .join("\n");
     if let Err(e) = fs::write(path, text) {
@@ -117,6 +135,15 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Tabs are the on-disk separator and newlines the record separator.
+fn clean_category(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 const STRETCH_BLOCK: usize = 8_192;
@@ -293,9 +320,12 @@ struct ReadAlong {
     last_width: f32,
     sidebar_open: bool,
     speed: f32,
-    library: Vec<PathBuf>,
+    library: Vec<LibraryEntry>,
     confirm_delete: Option<PathBuf>,
     info: Option<PathBuf>,
+    /// Path whose category is being edited, plus the new-category name buffer.
+    category_prompt: Option<PathBuf>,
+    category_name: String,
     /// Entrance progress of whichever dialog is open: 0 when none is.
     dialog_t: f32,
     timings: HashMap<PathBuf, webgpu_tts::Timing>,
@@ -359,6 +389,8 @@ impl ReadAlong {
             library: load_library(),
             confirm_delete: None,
             info: None,
+            category_prompt: None,
+            category_name: String::new(),
             dialog_t: 0.0,
             timings: HashMap::new(),
             synth: None,
@@ -420,8 +452,11 @@ impl ReadAlong {
         }
         self.pdfium = Some(pdfium);
         self.document = Some(document);
-        if !self.library.contains(&path) {
-            self.library.push(path.clone());
+        if !self.library.iter().any(|entry| entry.path == path) {
+            self.library.push(LibraryEntry {
+                path: path.clone(),
+                category: None,
+            });
             save_library(&self.library);
         }
         let (tx, rx) = mpsc::channel();
@@ -662,6 +697,134 @@ impl ReadAlong {
             }
             Err(e) => self.status = format!("Could not clear cache: {e:#}"),
         }
+    }
+
+    fn remove_library_entry(&mut self, pdf: &Path) {
+        self.library.retain(|entry| entry.path != pdf);
+        save_library(&self.library);
+    }
+
+    fn move_library_entry(&mut self, pdf: &Path, category: Option<String>) {
+        if let Some(entry) = self.library.iter_mut().find(|entry| entry.path == pdf) {
+            entry.category = category;
+        }
+        save_library(&self.library);
+    }
+
+    fn library_row(&mut self, ui: &mut egui::Ui, entry: LibraryEntry) {
+        let pdf = &entry.path;
+        let current = Path::new(&self.path) == pdf;
+        // Flat, full-width rows: only hover, press and the
+        // current row get a fill.
+        tone(
+            ui,
+            Color32::TRANSPARENT,
+            WIDGET_ACTIVE,
+            WIDGET_ACTIVE,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let row = ui.cursor().min;
+                    let width = ui.available_width() - 30.0;
+                    if current {
+                        // One fill behind the whole row: the
+                        // buttons on it are transparent at rest.
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(row, Vec2::new(width + 30.0, 26.0)),
+                            CornerRadius::same(8),
+                            WIDGET_HOVER,
+                        );
+                    }
+                    let label = if current {
+                        RichText::new(file_name(pdf))
+                            .color(Color32::WHITE)
+                            .size(13.0)
+                            .strong()
+                    } else {
+                        RichText::new(file_name(pdf)).color(TEXT_SOFT).size(13.0)
+                    };
+                    let open = ui.add_sized(
+                        Vec2::new(width, 26.0),
+                        Button::new(label)
+                            // A grow atom after the label keeps it left-aligned
+                            // inside the full-width row.
+                            .right_text("")
+                            .corner_radius(CornerRadius::same(8))
+                            .truncate(),
+                    );
+                    if open.clicked() {
+                        self.path = pdf.to_string_lossy().into_owned();
+                        self.load();
+                    }
+                    open.on_hover_text(pdf.to_string_lossy());
+                    let info_pdf = pdf.canonicalize().unwrap_or_else(|_| pdf.clone());
+                    let mut categories: Vec<String> = Vec::new();
+                    for category in self.library.iter().filter_map(|e| e.category.as_ref()) {
+                        if !categories.iter().any(|c| c == category) {
+                            categories.push(category.clone());
+                        }
+                    }
+                    let button = ui
+                        .push_id(pdf, |ui| {
+                            tone(
+                                ui,
+                                Color32::TRANSPARENT,
+                                WIDGET_HOVER,
+                                WIDGET_ACTIVE,
+                                |ui| {
+                                    // The dots plus egui's button padding are
+                                    // wider than 26, so drop the padding to
+                                    // keep the box square.
+                                    ui.spacing_mut().button_padding = Vec2::ZERO;
+                                    let button = ui.add_sized(
+                                        Vec2::splat(26.0),
+                                        Button::new(RichText::new("⋯").size(16.0).color(MUTED))
+                                            .corner_radius(CornerRadius::same(13)),
+                                    );
+                                    egui::Popup::menu(&button).show(|ui| {
+                                        if ui.button("Info").clicked() {
+                                            self.info = Some(info_pdf.clone());
+                                            ui.close();
+                                        }
+                                        ui.menu_button("Move to", |ui| {
+                                            if ui.button("Uncategorized").clicked() {
+                                                self.move_library_entry(pdf, None);
+                                                ui.close();
+                                            }
+                                            for category in &categories {
+                                                if ui.button(category).clicked() {
+                                                    self.move_library_entry(
+                                                        pdf,
+                                                        Some(category.clone()),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.separator();
+                                            if ui.button("New category…").clicked() {
+                                                self.category_prompt = Some(pdf.clone());
+                                                self.category_name.clear();
+                                                ui.close();
+                                            }
+                                        });
+                                        if ui.button("Remove from library").clicked() {
+                                            self.remove_library_entry(pdf);
+                                            ui.close();
+                                        }
+                                        if ui.button("Delete audio…").clicked() {
+                                            self.confirm_delete = Some(pdf.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                    button
+                                },
+                            )
+                        })
+                        .inner;
+                    button.on_hover_text("More options");
+                });
+            },
+        );
     }
 
     fn highlight_boxes(
@@ -1108,7 +1271,7 @@ impl eframe::App for ReadAlong {
                 ctx.request_repaint();
             }
         }
-        if self.info.is_some() || self.confirm_delete.is_some() {
+        if self.info.is_some() || self.confirm_delete.is_some() || self.category_prompt.is_some() {
             if self.dialog_t < 1.0 {
                 self.dialog_t = (self.dialog_t + ctx.input(|i| i.stable_dt) / 0.14).min(1.0);
                 ctx.request_repaint();
@@ -1164,101 +1327,42 @@ impl eframe::App for ReadAlong {
                     if self.library.is_empty() {
                         ui.label(RichText::new("No PDFs added yet").color(MUTED).size(13.0));
                     } else {
-                        for pdf in self.library.clone() {
-                            let current = Path::new(&self.path) == pdf;
-                            // Flat, full-width rows: only hover, press and the
-                            // current row get a fill.
-                            tone(
-                                ui,
-                                Color32::TRANSPARENT,
-                                WIDGET_ACTIVE,
-                                WIDGET_ACTIVE,
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let row = ui.cursor().min;
-                                        let width = ui.available_width() - 30.0;
-                                        if current {
-                                            // One fill behind the whole row: the
-                                            // buttons on it are transparent at rest.
-                                            ui.painter().rect_filled(
-                                                egui::Rect::from_min_size(
-                                                    row,
-                                                    Vec2::new(width + 30.0, 26.0),
-                                                ),
-                                                CornerRadius::same(8),
-                                                WIDGET_HOVER,
-                                            );
-                                        }
-                                        let label = if current {
-                                            RichText::new(file_name(&pdf))
-                                                .color(Color32::WHITE)
-                                                .size(13.0)
-                                                .strong()
-                                        } else {
-                                            RichText::new(file_name(&pdf))
-                                                .color(TEXT_SOFT)
-                                                .size(13.0)
-                                        };
-                                        let open = ui.add_sized(
-                                            Vec2::new(width, 26.0),
-                                            Button::new(label)
-                                                // A grow atom after the label keeps it left-aligned
-                                                // inside the full-width row.
-                                                .right_text("")
-                                                .corner_radius(CornerRadius::same(8))
-                                                .truncate(),
-                                        );
-                                        if open.clicked() {
-                                            self.path = pdf.to_string_lossy().into_owned();
-                                            self.load();
-                                        }
-                                        open.on_hover_text(pdf.to_string_lossy());
-                                        let info_pdf =
-                                            pdf.canonicalize().unwrap_or_else(|_| pdf.clone());
-                                        let button = ui
-                                            .push_id(&pdf, |ui| {
-                                                tone(
-                                                    ui,
-                                                    Color32::TRANSPARENT,
-                                                    WIDGET_HOVER,
-                                                    WIDGET_ACTIVE,
-                                                    |ui| {
-                                                        // The dots plus egui's button padding are
-                                                        // wider than 26, so drop the padding to
-                                                        // keep the box square.
-                                                        ui.spacing_mut().button_padding =
-                                                            Vec2::ZERO;
-                                                        let button = ui.add_sized(
-                                                            Vec2::splat(26.0),
-                                                            Button::new(
-                                                                RichText::new("⋯")
-                                                                    .size(16.0)
-                                                                    .color(MUTED),
-                                                            )
-                                                            .corner_radius(CornerRadius::same(13)),
-                                                        );
-                                                        egui::Popup::menu(&button).show(|ui| {
-                                                            if ui.button("Info").clicked() {
-                                                                self.info = Some(info_pdf.clone());
-                                                                ui.close();
-                                                            }
-                                                            if ui.button("Delete audio…").clicked()
-                                                            {
-                                                                self.confirm_delete =
-                                                                    Some(pdf.clone());
-                                                                ui.close();
-                                                            }
-                                                        });
-                                                        button
-                                                    },
-                                                )
-                                            })
-                                            .inner;
-                                        button.on_hover_text("More options");
-                                    });
-                                },
+                        let mut groups: Vec<(Option<String>, Vec<LibraryEntry>)> = Vec::new();
+                        for entry in self.library.clone() {
+                            if let Some((_, entries)) = groups
+                                .iter_mut()
+                                .find(|(category, _)| *category == entry.category)
+                            {
+                                entries.push(entry);
+                            } else {
+                                // Uncategorized always leads; other categories
+                                // keep the order in which they first appear.
+                                let at = if entry.category.is_none() {
+                                    0
+                                } else {
+                                    groups.len()
+                                };
+                                groups.insert(at, (entry.category.clone(), vec![entry]));
+                            }
+                        }
+                        for (i, (category, entries)) in groups.into_iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(12.0);
+                            }
+                            let (name, color) = match &category {
+                                Some(name) => (name.as_str(), WORD_HL),
+                                None => ("Uncategorized", MUTED),
+                            };
+                            ui.label(
+                                RichText::new(format!("{} ({})", name, entries.len()))
+                                    .color(color)
+                                    .size(11.0)
+                                    .strong(),
                             );
+                            ui.add_space(4.0);
+                            for entry in entries {
+                                self.library_row(ui, entry);
+                            }
                         }
                     }
 
@@ -1662,6 +1766,7 @@ impl eframe::App for ReadAlong {
 
         self.delete_dialog(ui.ctx());
         self.info_dialog(ui.ctx());
+        self.category_dialog(ui.ctx());
     }
 }
 
@@ -1729,6 +1834,53 @@ impl ReadAlong {
             });
         if close || response.should_close() {
             self.confirm_delete = None;
+        }
+    }
+
+    fn category_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pdf) = self.category_prompt.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut create = false;
+        let t = self.dialog_t;
+        let response = egui::Modal::new(egui::Id::unique("new-category"))
+            .frame(dialog_frame(ctx, t))
+            .backdrop_color(dialog_backdrop(t))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("New category").strong().size(15.0));
+                ui.add_space(10.0);
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.category_name)
+                        .hint_text("Category name")
+                        .desired_width(240.0),
+                );
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    create = true;
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    let add = tone(ui, ACCENT, ACCENT_HOVER, ACCENT_PRESS, |ui| {
+                        ui.add(Button::new(RichText::new("Create").color(Color32::WHITE)))
+                    });
+                    if add.clicked() && !clean_category(&self.category_name).is_empty() {
+                        create = true;
+                    }
+                });
+            });
+        if create {
+            let name = clean_category(&self.category_name);
+            if !name.is_empty() {
+                self.move_library_entry(&pdf, Some(name));
+            }
+        }
+        if close || create || response.should_close() {
+            self.category_prompt = None;
+            self.category_name.clear();
         }
     }
 
@@ -2167,7 +2319,7 @@ mod smoke {
     }
 
     #[test]
-    fn library_round_trips_paths() {
+    fn library_round_trips_paths_and_categories() {
         let dir = std::env::temp_dir().join(format!(
             "readalong-library-test-{}-{}",
             std::process::id(),
@@ -2177,13 +2329,36 @@ mod smoke {
                 .as_nanos()
         ));
         let path = dir.join("library.txt");
-        save_library_to(
-            &path,
-            &[PathBuf::from("/tmp/one.pdf"), PathBuf::from("/tmp/two.pdf")],
+        let entries = [
+            LibraryEntry {
+                path: PathBuf::from("/tmp/one.pdf"),
+                category: None,
+            },
+            LibraryEntry {
+                path: PathBuf::from("/tmp/two.pdf"),
+                category: Some("Physics".into()),
+            },
+        ];
+        save_library_to(&path, &entries);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "/tmp/one.pdf\nPhysics\t/tmp/two.pdf"
         );
+        assert_eq!(load_library_from(&path), entries);
+        // Old library.txt files have one bare path per line.
+        fs::write(&path, "/tmp/one.pdf\n/tmp/two.pdf").unwrap();
         assert_eq!(
             load_library_from(&path),
-            [PathBuf::from("/tmp/one.pdf"), PathBuf::from("/tmp/two.pdf")]
+            [
+                LibraryEntry {
+                    path: PathBuf::from("/tmp/one.pdf"),
+                    category: None,
+                },
+                LibraryEntry {
+                    path: PathBuf::from("/tmp/two.pdf"),
+                    category: None,
+                }
+            ]
         );
         fs::remove_dir_all(dir).unwrap();
     }
