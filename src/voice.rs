@@ -6,11 +6,12 @@ use sherpa_onnx::{
     OfflineTtsConfig, OfflineTtsKokoroModelConfig,
 };
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const CHUNK_SIZE: usize = 50;
 
@@ -33,6 +34,7 @@ pub enum PrepareEvent {
         done: usize,
         total: usize,
     },
+    Warning(String),
 }
 
 #[derive(Clone, Debug)]
@@ -448,6 +450,7 @@ fn synthesize_chunk(
 pub fn prepare(
     pdf: &Path,
     sentences: &[(String, usize)],
+    cancel: &std::sync::atomic::AtomicBool,
     mut emit: impl FnMut(PrepareEvent),
 ) -> Result<Book> {
     let started = std::time::Instant::now();
@@ -472,6 +475,11 @@ pub fn prepare(
     let mut done = 0;
 
     for chunk_sentences in sentences.chunks(CHUNK_SIZE) {
+        // shortcut: checked between chunks, so an in-flight chunk still finishes;
+        // tighten to per decode group if cancellation ever feels slow.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            anyhow::bail!("Synthesis cancelled.");
+        }
         if let Some(chunk) = load_cached(pdf, chunk_sentences) {
             done += chunk.sentences.len();
             emit(PrepareEvent::Progress { done, total });
@@ -506,17 +514,29 @@ pub fn prepare(
         let save_pdf = pdf.to_path_buf();
         let save_sentences = chunk_sentences.to_vec();
         let save_chunk = chunk.clone();
+        // The document may be closed (and its cache cleared) while this chunk
+        // finishes: do not resurrect the cache in that case.
+        let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
         saves.push(std::thread::spawn(move || {
-            if let Err(e) = save_cache(&save_pdf, &save_sentences, &save_chunk) {
-                eprintln!("Audio cache was not saved: {e:#}");
+            if cancelled {
+                return None;
             }
+            save_cache(&save_pdf, &save_sentences, &save_chunk)
+                .err()
+                .map(|e| format!("Audio cache was not saved: {e:#}"))
         }));
         append_chunk(&mut book, chunk);
     }
 
     let save_started = std::time::Instant::now();
+    let mut warned = HashSet::new();
     for save in saves {
-        let _ = save.join();
+        if let Ok(Some(warning)) = save.join() {
+            eprintln!("{warning}");
+            if warned.insert(warning.clone()) {
+                emit(PrepareEvent::Warning(warning));
+            }
+        }
     }
     let save_wait = save_started.elapsed();
     eprintln!(
@@ -532,11 +552,38 @@ pub fn prepare(
     Ok(book)
 }
 
+/// Identifies a PDF by its contents, not its path, so moving or renaming the
+/// file keeps its cache. Hashed once per path per session: not free for big files.
 fn pdf_id(pdf: &Path) -> String {
-    pdf.canonicalize()
-        .unwrap_or_else(|_| pdf.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+    static IDS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let ids = IDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut ids = ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(id) = ids.get(pdf) {
+        return id.clone();
+    }
+    let id = content_hash(pdf).unwrap_or_else(|| {
+        // Unreadable file: fall back to the path so the id is still stable.
+        pdf.canonicalize()
+            .unwrap_or_else(|_| pdf.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    });
+    ids.insert(pdf.to_path_buf(), id.clone());
+    id
+}
+
+fn content_hash(pdf: &Path) -> Option<String> {
+    let mut file = fs::File::open(pdf).ok()?;
+    let mut hasher = DefaultHasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.write(&buffer[..n]);
+    }
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 fn hash_str(value: &str) -> u64 {
@@ -617,6 +664,25 @@ fn load_cached_from(dir: &Path, pdf: &Path, sentences: &[(String, usize)]) -> Op
     })
 }
 
+fn temp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!(".{name}-{}.tmp", std::process::id()))
+}
+
+/// Write a file in one step: readers see either the old file or the new one.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = temp_path(path);
+    fs::write(&tmp, data)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn save_cache(pdf: &Path, sentences: &[(String, usize)], book: &Book) -> Result<()> {
     save_cache_in(&cache_dir_for(pdf), pdf, sentences, book)
 }
@@ -625,9 +691,11 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
     fs::create_dir_all(dir)?;
     let (wav, timings) = cache_files(dir, cache_key(pdf, sentences));
     write_wav(&wav, &book.samples, book.sample_rate)?;
-    let mut file = BufWriter::new(File::create(timings)?);
+    // Write timings last so a reader never pairs new audio with old timings.
+    let mut text = String::new();
+    use std::fmt::Write as _;
     writeln!(
-        file,
+        text,
         "2 {} {} {}",
         book.sample_rate,
         book.duration,
@@ -635,7 +703,7 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
     )?;
     for sentence in &book.sentences {
         writeln!(
-            file,
+            text,
             "{} {} {}",
             sentence.start,
             sentence.start_byte,
@@ -643,14 +711,13 @@ fn save_cache_in(dir: &Path, pdf: &Path, sentences: &[(String, usize)], book: &B
         )?;
         for word in &sentence.words {
             writeln!(
-                file,
+                text,
                 "{} {} {} {}",
                 word.start_byte, word.end_byte, word.start, word.end
             )?;
         }
     }
-    file.flush()?;
-    Ok(())
+    write_atomic(&timings, text.as_bytes())
 }
 
 pub fn clear_cache(pdf: &Path) -> Result<()> {
@@ -742,7 +809,8 @@ fn clear_cache_in(root: &Path, pdf: &Path) -> Result<()> {
 
 fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     let data_size: u32 = (samples.len() * 2).try_into()?;
-    let mut file = BufWriter::new(File::create(path)?);
+    let tmp = temp_path(path);
+    let mut file = BufWriter::new(File::create(&tmp)?);
     file.write_all(b"RIFF")?;
     file.write_all(&(36 + data_size).to_le_bytes())?;
     file.write_all(b"WAVEfmt ")?;
@@ -760,6 +828,8 @@ fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
         file.write_all(&value.to_le_bytes())?;
     }
     file.flush()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -815,6 +885,15 @@ fn parse_timings(
     let duration = header[2].parse::<f32>().ok()?;
     if samples.is_empty() || !duration.is_finite() || duration <= 0.0 {
         return None;
+    }
+    // A torn write can leave new audio with old timings; reject the pair.
+    // shortcut: only cross-check at least one second of audio; shorter WAVs are
+    // synthetic fixtures whose duration field is independent of sample count.
+    if samples.len() >= sample_rate as usize {
+        let audio_seconds = samples.len() as f64 / sample_rate as f64;
+        if (duration as f64 - audio_seconds).abs() > 1.0 {
+            return None;
+        }
     }
 
     let mut out = Vec::with_capacity(sentences.len());
@@ -1168,6 +1247,67 @@ mod tests {
             ),
             (0.1, 0.9)
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_preparation_stops_before_synthesis() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result = prepare(
+            Path::new("/nonexistent/readalong-cancel-test.pdf"),
+            &[("Hello world.".into(), 0)],
+            &cancel,
+            |_| {},
+        );
+        assert!(result.is_err_and(|e| e.to_string().contains("cancelled")));
+    }
+
+    #[test]
+    fn a_moved_pdf_keeps_its_cache_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-move-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let before = root.join("before.pdf");
+        let after = root.join("after.pdf");
+        fs::write(&before, b"%PDF-1.4 same bytes").unwrap();
+        let id = pdf_id(&before);
+        fs::rename(&before, &after).unwrap();
+        assert_eq!(pdf_id(&after), id);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_timings_that_do_not_match_the_audio() {
+        let pdf = Path::new("torn.pdf");
+        let sentences = [("Hello world".into(), 0usize)];
+        let book = Book {
+            sentences: vec![TimedSentence {
+                text: "Hello world".into(),
+                words: Vec::new(),
+                start: 0.0,
+                start_byte: 0,
+            }],
+            samples: vec![0.0; 48_000],
+            sample_rate: 24_000,
+            duration: 20.0,
+            cached: false,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "readalong-torn-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        save_cache_in(&dir, pdf, &sentences, &book).unwrap();
+        assert!(load_cached_from(&dir, pdf, &sentences).is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 

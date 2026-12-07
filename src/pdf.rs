@@ -1,13 +1,27 @@
 use anyhow::{Context, Result};
 use eframe::egui;
-pub use pdfium_render::prelude::Pdfium;
+pub use pdfium_render::prelude::{PdfDocument, Pdfium};
 use pdfium_render::prelude::{
     PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageRenderRotation, PdfRenderConfig,
     PdfiumError,
 };
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::voice::model_dir;
+
+thread_local! {
+    // Rendering happens on the UI thread; one document per path avoids parsing
+    // the whole PDF again for every page image.
+    // shortcut: replaced documents stay leaked, bounded by PDFs opened in a session;
+    // upgrade to a slot map if users routinely open hundreds of files.
+    static PDFIUM: RefCell<Option<&'static Pdfium>> = const { RefCell::new(None) };
+    static DOCS: RefCell<HashMap<PathBuf, (SystemTime, &'static PdfDocument<'static>)>> =
+        RefCell::new(HashMap::new());
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct CharBox {
@@ -41,43 +55,49 @@ impl CharBox {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PageLayout {
+    /// Display size, already rotated by PDFium.
     pub width: f32,
     pub height: f32,
     pub rotation: u8,
+    /// Page-box size before rotation, for converting text glyph coordinates.
+    pub source_width: f32,
+    pub source_height: f32,
 }
 
 impl PageLayout {
     pub fn display_height(&self, width: f32) -> f32 {
-        let (w, h) = if self.rotation % 2 == 1 {
-            (self.height, self.width)
-        } else {
-            (self.width, self.height)
-        };
-        width * h / w
+        width * self.height / self.width
     }
 }
 
 #[derive(Debug)]
 pub struct PdfBook {
-    pub path: PathBuf,
     pub pages: Vec<PageLayout>,
     pub text: String,
     pub chars: Vec<(usize, usize, CharBox)>,
 }
 
-pub fn pdfium() -> Result<Pdfium> {
-    let lib = Pdfium::pdfium_platform_library_name_at_path(&model_dir().join("pdfium"));
-    let bindings = if lib.is_file() {
-        Pdfium::bind_to_library(&lib)
-    } else {
-        Pdfium::bind_to_system_library()
-    };
-    match bindings {
-        Ok(bindings) => Ok(Pdfium::new(bindings)),
-        // Bindings are global; reuse them instead of treating a second PDF load as an error.
-        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
-        Err(e) => Err(e.into()),
-    }
+pub fn pdfium() -> Result<&'static Pdfium> {
+    PDFIUM.with(|slot| {
+        if let Some(pdfium) = *slot.borrow() {
+            return Ok(pdfium);
+        }
+        let lib = Pdfium::pdfium_platform_library_name_at_path(&model_dir().join("pdfium"));
+        let bindings = if lib.is_file() {
+            Pdfium::bind_to_library(&lib)
+        } else {
+            Pdfium::bind_to_system_library()
+        };
+        let pdfium = match bindings {
+            Ok(bindings) => Pdfium::new(bindings),
+            // Bindings are global; reuse them instead of treating a second load as an error.
+            Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Pdfium::default(),
+            Err(e) => return Err(e.into()),
+        };
+        let pdfium: &'static Pdfium = Box::leak(Box::new(pdfium));
+        *slot.borrow_mut() = Some(pdfium);
+        Ok(pdfium)
+    })
 }
 
 /// Some PDFs map ligature glyphs to private-use codepoints (this font uses
@@ -171,10 +191,29 @@ fn drawn_bars(page: &PdfPage, tokens: &[(char, CharBox)]) -> Vec<(usize, CharBox
     bars
 }
 
-pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
-    let doc = pdfium
-        .load_pdf_from_file(path, None)
-        .with_context(|| format!("Could not open {}", path.display()))?;
+pub fn open(pdfium: &'static Pdfium, path: &Path) -> Result<(PdfBook, &'static PdfDocument<'static>)> {
+    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let cached = DOCS.with(|docs| {
+        docs.borrow()
+            .get(path)
+            .filter(|(when, _)| Some(*when) == modified)
+            .map(|(_, doc)| *doc)
+    });
+    let doc = match cached {
+        Some(doc) => doc,
+        None => {
+            let doc = pdfium
+                .load_pdf_from_file(path, None)
+                .with_context(|| format!("Could not open {}", path.display()))?;
+            let doc: &'static PdfDocument<'static> = Box::leak(Box::new(doc));
+            if let Some(when) = modified {
+                DOCS.with(|docs| {
+                    docs.borrow_mut().insert(path.to_path_buf(), (when, doc));
+                });
+            }
+            doc
+        }
+    };
     let mut pages = Vec::new();
     let mut text = String::new();
     let mut chars = Vec::new();
@@ -185,10 +224,19 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
             PdfPageRenderRotation::Degrees180 => 2,
             PdfPageRenderRotation::Degrees270 => 3,
         };
+        // PDFium reports width/height after /Rotate; text glyph boxes are in
+        // the unrotated page box, so recover those dimensions for the transform.
+        let (source_width, source_height) = if rotation % 2 == 1 {
+            (page.height().value, page.width().value)
+        } else {
+            (page.width().value, page.height().value)
+        };
         pages.push(PageLayout {
             width: page.width().value,
             height: page.height().value,
             rotation,
+            source_width,
+            source_height,
         });
         let page_text = page.text()?;
         let mut tokens: Vec<(char, CharBox)> = Vec::new();
@@ -248,40 +296,36 @@ pub fn open(pdfium: &Pdfium, path: &Path) -> Result<PdfBook> {
             text.push(' ');
         }
     }
-    Ok(PdfBook {
-        path: path.to_path_buf(),
-        pages,
-        text,
-        chars,
-    })
+    Ok((
+        PdfBook {
+            pages,
+            text,
+            chars,
+        },
+        doc,
+    ))
 }
 
 impl PdfBook {
     pub fn boxes(&self, start: usize, end: usize) -> Vec<CharBox> {
-        self.chars
-            .iter()
-            .filter(|(s, e, _)| *s < end && *e > start)
-            .map(|(_, _, b)| *b)
-            .collect()
+        // Glyphs are ordered by byte position, so only the overlapping slice matters.
+        let from = self.chars.partition_point(|(_, e, _)| *e <= start);
+        let to = self.chars.partition_point(|(s, _, _)| *s < end);
+        self.chars[from..to].iter().map(|(_, _, b)| *b).collect()
     }
 
     pub fn first_box(&self, start: usize, end: usize) -> Option<CharBox> {
-        self.chars
-            .iter()
-            .find(|(s, e, _)| *s < end && *e > start)
-            .map(|(_, _, b)| *b)
+        let from = self.chars.partition_point(|(_, e, _)| *e <= start);
+        let to = self.chars.partition_point(|(s, _, _)| *s < end);
+        self.chars[from..to].first().map(|(_, _, b)| *b)
     }
 }
 
 pub fn render_page(
-    pdfium: &Pdfium,
-    path: &Path,
+    doc: &'static PdfDocument<'static>,
     page: usize,
     width: f32,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    let doc = pdfium
-        .load_pdf_from_file(path, None)
-        .with_context(|| format!("Could not open {}", path.display()))?;
     let page = doc
         .pages()
         .get(page as i32)
@@ -307,9 +351,9 @@ pub fn screen_box(page: &PageLayout, b: CharBox, rect: egui::Rect) -> egui::Rect
     let mut max_y = f32::NEG_INFINITY;
     for (x, y) in corners {
         let (nx, ny) = match page.rotation {
-            1 => (y, page.width - x),
-            2 => (page.width - x, page.height - y),
-            3 => (page.height - y, x),
+            1 => (y, page.source_width - x),
+            2 => (page.source_width - x, page.source_height - y),
+            3 => (page.source_height - y, x),
             _ => (x, y),
         };
         min_x = min_x.min(nx);
@@ -318,9 +362,9 @@ pub fn screen_box(page: &PageLayout, b: CharBox, rect: egui::Rect) -> egui::Rect
         max_y = max_y.max(ny);
     }
     let (w, h) = if page.rotation % 2 == 1 {
-        (page.height, page.width)
+        (page.source_height, page.source_width)
     } else {
-        (page.width, page.height)
+        (page.source_width, page.source_height)
     };
     let x0 = rect.left() + min_x / w * rect.width();
     let x1 = rect.left() + max_x / w * rect.width();
@@ -376,7 +420,8 @@ mod tests {
     #[ignore = "manual: check the fixture PDFs read the way they look"]
     fn fixtures_extract_subscripts_and_ligatures() {
         let pdfium = super::pdfium().unwrap();
-        let math = super::open(&pdfium, std::path::Path::new("pg57- mst374-handbook.pdf")).unwrap();
+        let (math, _) =
+            super::open(pdfium, std::path::Path::new("pg57- mst374-handbook.pdf")).unwrap();
         assert!(math.text.contains("x sub i"), "{}", math.text);
         assert!(math.text.contains("y bar sub i"), "{}", math.text);
         // Saying "bar" lights the rule over the letter, not the letter again.
@@ -388,7 +433,7 @@ mod tests {
         // Words with short x-height letters on the same baseline stay words.
         assert!(math.text.contains("layer"), "{}", math.text);
         assert!(math.text.contains("Deep"), "{}", math.text);
-        let prose = super::open(&pdfium, std::path::Path::new("pg5-7handbook.pdf")).unwrap();
+        let (prose, _) = super::open(pdfium, std::path::Path::new("pg5-7handbook.pdf")).unwrap();
         assert!(prose.text.contains("first"), "{}", prose.text);
         assert!(prose.text.contains("definitions"), "{}", prose.text);
         // The bar of z̄ is a drawn rule, not a glyph: four conjugates plus the
@@ -400,7 +445,7 @@ mod tests {
         assert!(prose.text.contains("floor"), "{}", prose.text);
         assert!(!prose.text.contains(" sub "), "{}", prose.text);
         // The whole handbook: subscripts spoken, prose words untouched.
-        let long = super::open(&pdfium, std::path::Path::new("mst374-handbook.pdf")).unwrap();
+        let (long, _) = super::open(pdfium, std::path::Path::new("mst374-handbook.pdf")).unwrap();
         assert!(long.text.contains("x sub r"), "{}", long.text);
         assert!(long.text.contains("function"), "{}", long.text);
         assert!(long.text.contains("number"), "{}", long.text);
@@ -414,7 +459,7 @@ mod tests {
         let n = 50;
         let started = std::time::Instant::now();
         for _ in 0..n {
-            let _ = super::open(&pdfium, path).unwrap();
+            let _ = super::open(pdfium, path).unwrap();
         }
         eprintln!(
             "math-aware extraction: {:?}/page ({} iterations)",

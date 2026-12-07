@@ -16,7 +16,7 @@ set -euo pipefail
 
 REPO=$(git rev-parse --show-toplevel)
 DATA=${XDG_DATA_HOME:-$HOME/.local/share}
-WORK=/tmp/opencode/bench-run
+WORK=$(mktemp -d /tmp/opencode/bench-run.XXXXXX)
 RUNS=2
 PDF="$REPO/mst374-handbook.pdf"
 SENTENCES=160
@@ -49,12 +49,12 @@ done
 
 restore() {
   git -C "$REPO" checkout "$ORIG" >/dev/null 2>&1
+  rm -rf "$WORK"
 }
 trap restore EXIT
 
 # One isolated data dir so nothing replays from the real audio cache, while the
 # models are the shared installed ones.
-rm -rf "$WORK"
 mkdir -p "$WORK/data/readalong" "$WORK/run/benches"
 ln -s "$DATA/readalong/models" "$WORK/data/readalong/models"
 

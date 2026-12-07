@@ -138,9 +138,10 @@ pub fn enabled() -> bool {
     )
 }
 
-/// Identifies the audio this backend produces, for the audio cache key.
+/// Identifies the audio model, not the execution provider: a GPU session that
+/// falls back to CPU still runs the same decoder graph and produces the same audio.
 pub fn identity() -> String {
-    format!("webgpu-v1_0-a03c5b0c-v10lex-ws-lp6000x2-c224:{VOICE}")
+    format!("webgpu-v1_0-a03c5b0c-v10lex-ws-lp6000x2-c{MAX_TOKENS}:{VOICE}")
 }
 
 fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
@@ -592,7 +593,7 @@ mod tests {
                     .filter_map(|value| value.trim().parse::<usize>().ok())
                     .collect::<Vec<_>>()
             })
-            .unwrap_or(vec![40, 70, 95, 110, 128, 150, 200, 250, 350, 510]);
+            .unwrap_or(vec![40, 70, 95, 110, 128, 150, 200, MAX_TOKENS]);
         let phoneme = std::env::var("READALONG_CHAR")
             .ok()
             .filter(|value| !value.is_empty())

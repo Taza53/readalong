@@ -33,13 +33,17 @@ fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     // prepare() keeps no audio: it hands each group over as an event.
     let mut samples: Vec<f32> = Vec::new();
-    let mut book = voice::prepare(Path::new("bench-corpus"), &sentences, |event| {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut book = voice::prepare(Path::new("bench-corpus"), &sentences, &cancel, |event| {
         if let voice::PrepareEvent::Chunk { book, .. } = event {
             samples.extend_from_slice(&book.samples);
         }
     })?;
     let wall = started.elapsed().as_secs_f64();
     book.samples = samples;
+    if book.samples.is_empty() {
+        anyhow::bail!("no audio was produced; is benches/corpus.txt empty?");
+    }
 
     let mut nan = 0usize;
     let mut inf = 0usize;

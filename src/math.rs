@@ -357,7 +357,11 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
 
         let accent = tokens.get(i + 1).filter(|(n, _)| is_accent(*n));
         if c.is_alphanumeric() && (pending_bar || accent.is_some()) {
-            out.push(c, b);
+            if let Some(word) = greek(c) {
+                out.emit(word, b);
+            } else {
+                out.push(c, b);
+            }
             // The rule is its own glyph, so "bar" highlights the bar above the
             // letter instead of repeating the letter's box.
             out.emit("bar", accent.map(|(_, ab)| *ab).unwrap_or(b));
@@ -454,18 +458,38 @@ pub fn speak(tokens: &[(char, CharBox)]) -> Vec<(char, CharBox)> {
             if !out.chars.is_empty() && out.chars.last().is_some_and(|(c, _)| !c.is_whitespace()) {
                 out.push(c, b);
             }
+            // The rule can be drawn as a glyph before a gap and its variable.
+            bar_pending = pending_bar;
             i += 1;
             continue;
         }
 
+        // Only the first digit of a run says the phrase: x₁₀ -> "x sub one zero".
+        let continues = tokens[..i]
+            .last()
+            .is_some_and(|(prev, _)| sub_digit(*prev).is_some() || sup_digit(*prev).is_some());
         if let Some(d) = sub_digit(c) {
-            out.emit("sub", b);
+            if !continues {
+                out.emit("sub", b);
+            }
             out.emit(d, b);
             i += 1;
             continue;
         }
         if let Some(d) = sup_digit(c) {
-            out.emit(&power(d), b);
+            if continues {
+                // "²" and "³" are phrases on their own but digits in a run.
+                out.emit(
+                    match c {
+                        '²' => "two",
+                        '³' => "three",
+                        _ => d,
+                    },
+                    b,
+                );
+            } else {
+                out.emit(&power(d), b);
+            }
             i += 1;
             continue;
         }
@@ -721,6 +745,15 @@ mod tests {
     }
 
     #[test]
+    fn multi_digit_unicode_exponents_say_the_phrase_once() {
+        assert_eq!(speak_str("a¹⁰"), "a to the power of one zero");
+        assert_eq!(speak_str("x₁₀"), "x sub one zero");
+        assert_eq!(speak_str("a¹²"), "a to the power of one two");
+        // A separate group starts over.
+        assert_eq!(speak_str("a¹ b²"), "a to the power of one b squared");
+    }
+
+    #[test]
     fn conjugates_are_spoken_as_bar_and_star() {
         let normal = box_at(10.0, 10.0);
         let raised = box_at(14.0, 4.0); // asterisk sits above the z
@@ -729,6 +762,8 @@ mod tests {
         assert_eq!(text, "z star");
         assert_eq!(speak_str("z\u{304}"), "z bar");
         assert_eq!(speak_str("\u{304}z"), "z bar");
+        assert_eq!(speak_str("σ\u{304}"), "sigma bar");
+        assert_eq!(speak_str("\u{304} z"), "z bar");
     }
 
     #[test]

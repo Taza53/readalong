@@ -1,7 +1,6 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -212,16 +211,21 @@ impl Phonemizer {
         if key.is_empty() {
             return Pronunciation::default();
         }
-        if let Some(found) = self.cache.get(&key) {
+        // Keyed by the raw word: the result depends on its hyphens, not only on
+        // the normalized form ("well-known" and "wellknown" differ).
+        if let Some(found) = self.cache.get(word) {
             return found.clone();
         }
 
-        let digits = key.chars().all(|c| c.is_ascii_digit());
-        let espeak = (!digits && !self.kokoro.contains(&key))
+        let digits = ascii_digits(&key);
+        let decimal = decimal_words(word);
+        let espeak = (digits.is_none() && decimal.is_none() && !self.kokoro.contains(&key))
             .then(|| self.espeak_pronunciation(&key))
             .flatten();
-        let mut out = if digits {
-            let words = number_words(&key)
+        let mut out = if let Some(words) = &decimal {
+            self.lexicon_pronunciation(words)
+        } else if let Some(digits) = &digits {
+            let words = number_words(digits)
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
@@ -231,21 +235,21 @@ impl Phonemizer {
         } else {
             espeak
                 .clone()
-                .unwrap_or_else(|| self.lexicon_pronunciation(&self.subwords(&key)))
+                .unwrap_or_else(|| self.lexicon_pronunciation(&self.subwords(word)))
         };
         if out.kokoro.is_empty() {
             out.kokoro = espeak
                 .as_ref()
                 .map(|p| p.kokoro.clone())
-                .unwrap_or_else(|| self.lexicon_pronunciation(&self.subwords(&key)).kokoro);
+                .unwrap_or_else(|| self.lexicon_pronunciation(&self.subwords(word)).kokoro);
         }
         if out.mfa.is_empty() {
             out.mfa = espeak
                 .map(|p| p.mfa)
-                .unwrap_or_else(|| self.mfa_phones(&key));
+                .unwrap_or_else(|| self.mfa_phones(word));
         }
 
-        self.cache.insert(key, out.clone());
+        self.cache.insert(word.to_string(), out.clone());
         out
     }
 
@@ -306,8 +310,13 @@ impl Phonemizer {
             .enumerate()
             .flat_map(|(index, span)| {
                 let key = normalized(&span.text);
-                if key.chars().all(|c| c.is_ascii_digit()) {
-                    number_words(&key)
+                if let Some(words) = decimal_words(&span.text) {
+                    words
+                        .into_iter()
+                        .map(|word| (word, index))
+                        .collect::<Vec<_>>()
+                } else if let Some(digits) = ascii_digits(&key) {
+                    number_words(&digits)
                         .into_iter()
                         .map(|word| (word.to_owned(), index))
                         .collect::<Vec<_>>()
@@ -323,8 +332,8 @@ impl Phonemizer {
         if key.is_empty() {
             return;
         }
-        if key.chars().all(|c| c.is_ascii_digit()) {
-            out.extend(number_words(&key).into_iter().map(str::to_owned));
+        if let Some(digits) = ascii_digits(&key) {
+            out.extend(number_words(&digits).into_iter().map(str::to_owned));
             return;
         }
         if self.kokoro.contains(&key) {
@@ -336,8 +345,8 @@ impl Phonemizer {
             if run.is_empty() {
                 return;
             }
-            if run.chars().all(|c| c.is_ascii_digit()) {
-                out.extend(number_words(run).into_iter().map(str::to_owned));
+            if let Some(digits) = ascii_digits(run) {
+                out.extend(number_words(&digits).into_iter().map(str::to_owned));
             } else {
                 for ch in run.chars() {
                     let letter = ch.to_lowercase().to_string();
@@ -349,8 +358,8 @@ impl Phonemizer {
             run.clear();
         };
         for ch in part.chars() {
-            let is_digit = ch.is_ascii_digit();
-            if !run.is_empty() && run.chars().next().is_some_and(|c| c.is_ascii_digit()) != is_digit
+            let is_digit = digit_value(ch).is_some();
+            if !run.is_empty() && run.chars().next().is_some_and(|c| digit_value(c).is_some()) != is_digit
             {
                 flush(&mut run);
             }
@@ -380,18 +389,24 @@ impl Phonemizer {
 
     pub fn phonemes(&mut self, sentence: &str) -> Vec<i32> {
         let mut out = String::new();
-        let mut word = String::new();
-        for ch in sentence.chars() {
-            if ch.is_alphanumeric() || ((ch == '\'' || ch == '-') && !word.is_empty()) {
-                word.push(ch);
-            } else {
-                self.flush_word(&mut word, &mut out);
+        let mut last = 0;
+        // Same word boundaries as highlighting, so what is spoken and what is
+        // highlighted can never disagree.
+        for span in word_spans(sentence) {
+            for ch in sentence[last..span.start].chars() {
                 if self.tokens.contains(&ch) {
                     out.push(ch);
                 }
             }
+            let mut word = span.text;
+            self.flush_word(&mut word, &mut out);
+            last = span.end;
         }
-        self.flush_word(&mut word, &mut out);
+        for ch in sentence[last..].chars() {
+            if self.tokens.contains(&ch) {
+                out.push(ch);
+            }
+        }
         out.chars().map(|c| c as i32).collect()
     }
 
@@ -400,7 +415,7 @@ impl Phonemizer {
             return phones.to_vec();
         }
         let mut out = Vec::new();
-        for sub in self.subwords(&normalized(word)) {
+        for sub in self.subwords(word) {
             if let Some(phones) = self.mfa.get(&sub) {
                 out.extend_from_slice(phones);
             } else {
@@ -430,24 +445,27 @@ impl Phonemizer {
             }
             let phones = self.aligner_phones(&key);
             if phones.is_empty() {
-                return Err(anyhow!("No fallback pronunciation for {key}"));
+                // One unphoneable glyph must not cost the whole document its audio.
+                eprintln!("No pronunciation for {key}; leaving its lexicon entry unchanged");
+                continue;
             }
             overrides.push((key, phones));
         }
 
         let replaced: HashSet<String> = overrides.iter().map(|(key, _)| key.clone()).collect();
-        let mut file = File::create(out)
-            .with_context(|| format!("Could not write lexicon {}", out.display()))?;
+        let mut text = String::new();
+        use std::fmt::Write as _;
         for line in raw.lines() {
             let key = Self::aligner_key(line.split_whitespace().next().unwrap_or_default());
             if !replaced.contains(&key) {
-                writeln!(file, "{line}")?;
+                writeln!(text, "{line}")?;
             }
         }
         for (key, phones) in overrides {
-            writeln!(file, "{} {}", key, phones.join(" "))?;
+            writeln!(text, "{} {}", key, phones.join(" "))?;
         }
-        Ok(())
+        crate::voice::write_atomic(out, text.as_bytes())
+            .with_context(|| format!("Could not write lexicon {}", out.display()))
     }
 }
 
@@ -605,6 +623,64 @@ fn alnum_runs(word: &str) -> Vec<String> {
     runs
 }
 
+/// Common decimal digit blocks; `char::to_digit` only understands ASCII.
+fn digit_value(c: char) -> Option<u8> {
+    if c.is_ascii_digit() {
+        return Some(c as u8 - b'0');
+    }
+    const ZEROES: [u32; 5] = [0x660, 0x6f0, 0x966, 0x1040, 0xff10];
+    let cp = c as u32;
+    ZEROES
+        .iter()
+        .find(|&&zero| (zero..zero + 10).contains(&cp))
+        .map(|&zero| (cp - zero) as u8)
+}
+
+/// "3.14" -> "three point one four": the whole part as a number, then each
+/// fractional digit on its own. Version numbers and addresses ("1.2.3",
+/// "192.168.1.1") are read part by part instead.
+fn decimal_words(text: &str) -> Option<Vec<String>> {
+    let parts = text
+        .split('.')
+        .map(ascii_digits)
+        .collect::<Option<Vec<_>>>()?;
+    let (whole, rest) = parts.split_first()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut words: Vec<String> = number_words(whole)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for (n, part) in rest.iter().enumerate() {
+        words.push("point".to_owned());
+        if n == 0 && rest.len() == 1 {
+            words.extend(part.chars().map(digit_word));
+        } else {
+            words.extend(number_words(part).into_iter().map(str::to_owned));
+        }
+    }
+    Some(words)
+}
+
+fn digit_word(digit: char) -> String {
+    number_words(&digit.to_string())
+        .first()
+        .copied()
+        .unwrap_or("zero")
+        .to_owned()
+}
+
+/// Unicode digits map to their ASCII value; other characters return `None`.
+fn ascii_digits(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    text.chars()
+        .map(|c| digit_value(c).map(|d| (b'0' + d) as char))
+        .collect()
+}
+
 fn number_words(digits: &str) -> Vec<&'static str> {
     let groups: Vec<&str> = digits
         .as_bytes()
@@ -612,14 +688,26 @@ fn number_words(digits: &str) -> Vec<&'static str> {
         .map(|g| std::str::from_utf8(g).unwrap())
         .rev()
         .collect();
-    let scales = ["", "thousand", "million", "billion", "trillion"];
+    const SCALES: [&str; 11] = [
+        "",
+        "thousand",
+        "million",
+        "billion",
+        "trillion",
+        "quadrillion",
+        "quintillion",
+        "sextillion",
+        "septillion",
+        "octillion",
+        "nonillion",
+    ];
     let mut out = Vec::new();
     for (i, group) in groups.iter().enumerate() {
         let n: u32 = group.parse().unwrap_or(0);
         if n == 0 {
             continue;
         }
-        let scale = scales[groups.len() - 1 - i];
+        let scale = SCALES.get(groups.len() - 1 - i).copied().unwrap_or("");
         if !out.is_empty() && !scale.is_empty() && n < 100 {
             out.push("and");
         }
@@ -858,6 +946,56 @@ mod tests {
         );
         assert_eq!(number_words("2024"), ["two", "thousand", "twenty", "four"]);
         assert_eq!(number_words("0"), ["zero"]);
+    }
+
+    #[test]
+    fn more_than_five_groups_still_get_a_scale() {
+        let words = number_words("1234567890123456");
+        assert!(words.contains(&"quadrillion"));
+    }
+
+    #[test]
+    fn decimals_are_spoken_digit_by_digit() {
+        let mut p = Phonemizer::from_maps(
+            &[
+                ("three", &["θ"]),
+                ("point", &["p"]),
+                ("one", &["w"]),
+                ("four", &["f"]),
+            ],
+            &[],
+        );
+        let labels: Vec<String> = p
+            .spoken_words("The value is 3.14")
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect();
+        assert_eq!(labels, ["the", "value", "is", "three", "point", "one", "four"]);
+        assert_eq!(p.phonemes("3.14"), "θpwf".chars().map(|c| c as i32).collect::<Vec<_>>());
+        // Version numbers and addresses read part by part, not as one huge number.
+        let labels: Vec<String> = p
+            .spoken_words("1.2.3")
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect();
+        assert_eq!(labels, ["one", "point", "two", "point", "three"]);
+    }
+
+    #[test]
+    fn unicode_digits_are_spoken_as_numbers() {
+        let mut p = Phonemizer::from_maps(&[("three", &["θ", "ɹ", "ˈ", "i"])], &[]);
+        assert_eq!(p.spoken_words("٣")[0].0, "three");
+        assert!(!p.phonemes("٣").is_empty());
+    }
+
+    #[test]
+    fn hyphenated_oov_words_keep_their_subwords() {
+        let mut p = Phonemizer::from_maps(
+            &[("well", &["w", "ɛ", "l"]), ("known", &["n", "oʊ", "n"])],
+            &[],
+        );
+        assert_eq!(p.subwords("well-known"), ["well", "known"]);
+        assert_eq!(p.pronunciation("well-known").kokoro, ["w", "ɛ", "l", "n", "oʊ", "n"]);
     }
 
     /// The phonemes the v1.0 model expects, taken from Kokoro's own lexicon.

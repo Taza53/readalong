@@ -10,7 +10,7 @@ use egui::{
     Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Vec2,
     Visuals,
 };
-use pdf::{CharBox, PdfBook, Pdfium};
+use pdf::{CharBox, PdfBook, PdfDocument};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use rubberband::{Options, Stretcher};
 use std::collections::{HashMap, VecDeque};
@@ -57,9 +57,23 @@ fn load_library() -> Vec<LibraryEntry> {
 }
 
 fn load_library_from(path: &Path) -> Vec<LibraryEntry> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
+    let text = fs::read_to_string(path).unwrap_or_default();
+    if let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&text) {
+        return items
+            .into_iter()
+            .filter_map(|item| {
+                Some(LibraryEntry {
+                    path: PathBuf::from(item.get("path")?.as_str()?),
+                    category: item
+                        .get("category")
+                        .and_then(|category| category.as_str())
+                        .map(str::to_owned),
+                })
+            })
+            .collect();
+    }
+    // Old library.txt files had one bare path (or category<TAB>path) per line.
+    text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| match line.split_once('\t') {
             Some((category, path)) => LibraryEntry {
@@ -85,15 +99,17 @@ fn save_library_to(path: &Path, library: &[LibraryEntry]) {
             return;
         }
     }
-    let text = library
+    let items: Vec<_> = library
         .iter()
-        .map(|entry| match &entry.category {
-            Some(category) => format!("{}\t{}", category, entry.path.to_string_lossy()),
-            None => entry.path.to_string_lossy().into_owned(),
+        .map(|entry| {
+            serde_json::json!({
+                "path": entry.path.to_string_lossy(),
+                "category": entry.category,
+            })
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let Err(e) = fs::write(path, text) {
+        .collect();
+    let text = serde_json::to_string_pretty(&items).unwrap_or_default();
+    if let Err(e) = voice::write_atomic(path, text.as_bytes()) {
         eprintln!("Could not save PDF library: {e}");
     }
 }
@@ -119,7 +135,11 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 fn ago(time: std::time::SystemTime) -> String {
-    let secs = time.elapsed().unwrap_or_default().as_secs();
+    // A file timestamped in the future (clock skew) is not an error worth a row.
+    let Ok(elapsed) = std::time::SystemTime::now().duration_since(time) else {
+        return "just now".into();
+    };
+    let secs = elapsed.as_secs();
     if secs < 60 {
         "just now".into()
     } else if secs < 3600 {
@@ -165,7 +185,7 @@ struct StretchSource {
 }
 
 impl StretchSource {
-    fn new(samples: Arc<Vec<f32>>, rate: u32, speed: f32, start: usize) -> Self {
+    fn new(samples: Arc<Vec<f32>>, rate: u32, speed: f32, start: usize, prime: bool) -> Self {
         let mut source = Self {
             samples,
             rate,
@@ -184,16 +204,18 @@ impl StretchSource {
             stretcher.set_max_process_size(STRETCH_BLOCK as u32);
             source.delay_left = stretcher.start_delay() as usize;
             source.stretcher = Some(stretcher);
-            // Prime enough output that swapping sources does not start with
-            // silence while the stretcher builds its first stretch profile.
-            let target = (rate as f32 * 0.4) as usize + source.delay_left + STRETCH_BLOCK;
-            while source.out.len() < target
-                && !source.output_done
-                && source.cursor < source.samples.len()
-            {
-                source.fill();
+            if prime {
+                // Prime enough output that swapping sources does not start with
+                // silence while the stretcher builds its first stretch profile.
+                let target = (rate as f32 * 0.4) as usize + source.delay_left + STRETCH_BLOCK;
+                while source.out.len() < target
+                    && !source.output_done
+                    && source.cursor < source.samples.len()
+                {
+                    source.fill();
+                }
+                source.drop_delay();
             }
-            source.drop_delay();
         }
         source
     }
@@ -290,6 +312,7 @@ enum PrepareMsg {
         done: usize,
         total: usize,
     },
+    Warning(String),
     Done(Result<Book, String>),
 }
 
@@ -299,7 +322,7 @@ struct ReadAlong {
     status: String,
     receiver: Option<Receiver<PrepareMsg>>,
     book: Option<Book>,
-    pdfium: Option<Pdfium>,
+    pdf_document: Option<&'static PdfDocument<'static>>,
     document: Option<PdfBook>,
     textures: HashMap<usize, (egui::TextureHandle, egui::TextureHandle)>,
     texture_width: u32,
@@ -330,6 +353,10 @@ struct ReadAlong {
     dialog_t: f32,
     timings: HashMap<PathBuf, webgpu_tts::Timing>,
     synth: Option<(PathBuf, webgpu_tts::Timing)>,
+    /// Last non-fatal problem from the synthesis thread, shown once it finishes.
+    warning: Option<String>,
+    /// Set to stop the running synthesis thread at its next chunk boundary.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ReadAlong {
@@ -370,7 +397,7 @@ impl ReadAlong {
             status: String::new(),
             receiver: None,
             book: None,
-            pdfium: None,
+            pdf_document: None,
             document: None,
             textures: HashMap::new(),
             texture_width: 0,
@@ -394,6 +421,8 @@ impl ReadAlong {
             dialog_t: 0.0,
             timings: HashMap::new(),
             synth: None,
+            warning: None,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         if !app.path.is_empty() {
             app.load();
@@ -402,6 +431,10 @@ impl ReadAlong {
     }
 
     fn load(&mut self) {
+        if self.receiver.is_some() {
+            self.status = "Still generating audio. Wait before opening another PDF.".into();
+            return;
+        }
         let path = PathBuf::from(&self.path);
         if !path.is_file() {
             self.status = format!("Not a file: {}", path.display());
@@ -414,8 +447,10 @@ impl ReadAlong {
             return;
         }
         self.status = "Opening PDF...".to_string();
+        self.warning = None;
         self.book = None;
         self.document = None;
+        self.pdf_document = None;
         self.textures.clear();
         self.play_chunks.clear();
         self.chunk_starts.clear();
@@ -430,7 +465,7 @@ impl ReadAlong {
                 return;
             }
         };
-        let document = match pdf::open(&pdfium, &path) {
+        let (document, pdf_document) = match pdf::open(pdfium, &path) {
             Ok(d) => d,
             Err(e) => {
                 self.status = format!("{e:#}");
@@ -450,7 +485,7 @@ impl ReadAlong {
                 "No extractable text in this PDF. Scanned/image PDFs are not supported.".into();
             return;
         }
-        self.pdfium = Some(pdfium);
+        self.pdf_document = Some(pdf_document);
         self.document = Some(document);
         if !self.library.iter().any(|entry| entry.path == path) {
             self.library.push(LibraryEntry {
@@ -462,13 +497,18 @@ impl ReadAlong {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         self.synth = Some((path.clone(), webgpu_tts::timing()));
+        self.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::clone(&self.cancel);
         std::thread::spawn(move || {
-            let result = voice::prepare(&path, &sentences, |event| match event {
+            let result = voice::prepare(&path, &sentences, &cancel, |event| match event {
                 voice::PrepareEvent::Progress { done, total } => {
                     let _ = tx.send(PrepareMsg::Progress(done, total));
                 }
                 voice::PrepareEvent::Chunk { book, done, total } => {
                     let _ = tx.send(PrepareMsg::Chunk { book, done, total });
+                }
+                voice::PrepareEvent::Warning(warning) => {
+                    let _ = tx.send(PrepareMsg::Warning(warning));
                 }
             });
             let _ = tx.send(PrepareMsg::Done(result.map_err(|e| format!("{e:#}"))));
@@ -483,7 +523,7 @@ impl ReadAlong {
         self.play_chunks.push(Arc::clone(&samples));
         self.source_starts.push(start / self.speed);
         if let Some(player) = &self.player {
-            player.append(StretchSource::new(samples, rate, self.speed, 0));
+            player.append(StretchSource::new(samples, rate, self.speed, 0, true));
         }
 
         if let Some(book) = self.book.as_mut() {
@@ -506,8 +546,19 @@ impl ReadAlong {
         let Some((pdf, base)) = self.synth.clone() else {
             return;
         };
+        // A panicking synthesis thread never sends Done; the closed channel is
+        // the only sign it is gone, and without it the app could never load again.
+        let mut disconnected = false;
         let messages: Vec<PrepareMsg> = match &self.receiver {
-            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            Some(rx) => std::iter::from_fn(|| match rx.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    None
+                }
+            })
+            .collect(),
             None => Vec::new(),
         };
         for msg in messages {
@@ -523,6 +574,7 @@ impl ReadAlong {
                     }
                 }
                 PrepareMsg::Chunk { book, done, total } => self.add_chunk(book, done, total),
+                PrepareMsg::Warning(warning) => self.warning = Some(warning),
                 PrepareMsg::Done(Ok(book)) => {
                     let sentences = book.sentences.len();
                     let mut note = String::new();
@@ -531,6 +583,9 @@ impl ReadAlong {
                     }
                     if book.cached {
                         note.push_str(" (cached)");
+                    }
+                    if let Some(warning) = self.warning.take() {
+                        note.push_str(&format!(" [{warning}]"));
                     }
                     // Every cached or synthesized chunk already arrived as a
                     // PrepareMsg::Chunk. Only an empty book has no player audio.
@@ -547,6 +602,10 @@ impl ReadAlong {
                     self.receiver = None;
                 }
             }
+        }
+        if disconnected && self.receiver.is_some() {
+            self.receiver = None;
+            self.status = "Synthesis stopped unexpectedly. Try loading again.".to_string();
         }
         let timing = webgpu_tts::timing().since(base);
         if timing.decode_calls > 0 {
@@ -611,11 +670,14 @@ impl ReadAlong {
         let mut out = seek_position(at, self.speed).as_secs_f32();
         for (i, chunk) in self.play_chunks.iter().enumerate().skip(index) {
             let start = if i == index { offset } else { 0 };
+            // shortcut: only the next two sources are primed; later chunk
+            // boundaries may gap, upgrade if that is audible.
             player.append(StretchSource::new(
                 Arc::clone(chunk),
                 rate,
                 self.speed,
                 start,
+                i <= index + 1,
             ));
             self.source_starts.push(out);
             let frames = chunk.len().saturating_sub(start) as f64;
@@ -664,9 +726,16 @@ impl ReadAlong {
     }
 
     fn close_document(&mut self) {
+        // Stop the synthesis thread; its remaining messages are dropped with
+        // the receiver, so a new document can be opened right away.
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.receiver = None;
+        self.synth = None;
         self.stop();
         self.book = None;
         self.document = None;
+        self.pdf_document = None;
         self.textures.clear();
         self.play_chunks.clear();
         self.chunk_starts.clear();
@@ -677,6 +746,11 @@ impl ReadAlong {
 
     fn clear_cache(&mut self, pdf: &Path) {
         let name = file_name(pdf);
+        // The synthesis thread would rewrite the cache we just deleted.
+        if Path::new(&self.path) == pdf && self.receiver.is_some() {
+            self.status = "Still generating audio. Wait before clearing the cache.".into();
+            return;
+        }
         match voice::clear_cache(pdf) {
             Ok(()) => {
                 self.timings.remove(pdf);
@@ -684,10 +758,10 @@ impl ReadAlong {
                     self.stop();
                     self.book = None;
                     self.document = None;
+                    self.pdf_document = None;
                     self.textures.clear();
                     self.play_chunks.clear();
                     self.chunk_starts.clear();
-                    self.receiver = None;
                     self.last_scrolled = None;
                     self.hl_anim = None;
                     self.status = format!("Cache cleared for {name}. Reload to regenerate.");
@@ -883,12 +957,8 @@ impl ReadAlong {
             self.textures.clear();
             self.texture_width = width;
         }
-        let path = {
-            let document = self.document.as_ref()?;
-            document.path.clone()
-        };
         let (rgba, w, h) =
-            pdf::render_page(self.pdfium.as_ref()?, &path, page, width as f32).ok()?;
+            pdf::render_page(*self.pdf_document.as_ref()?, page, width as f32).ok()?;
         let size = [w as usize, h as usize];
         let page_texture = ctx.load_texture(
             format!("page-{page}"),
@@ -2099,11 +2169,12 @@ mod smoke {
     #[test]
     fn maps_word_to_pdf_boxes() {
         let doc = PdfBook {
-            path: PathBuf::from("test.pdf"),
             pages: vec![PageLayout {
                 width: 600.0,
                 height: 800.0,
                 rotation: 0,
+                source_width: 600.0,
+                source_height: 800.0,
             }],
             text: "Hello world".into(),
             chars: vec![
@@ -2123,13 +2194,31 @@ mod smoke {
     }
 
     #[test]
+    fn rotated_pages_keep_their_aspect_and_box_position() {
+        let page = PageLayout {
+            width: 800.0,
+            height: 600.0,
+            rotation: 1,
+            source_width: 600.0,
+            source_height: 800.0,
+        };
+        assert_eq!(page.display_height(720.0), 540.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(720.0, 540.0));
+        let box_ = CharBox::glyph(0, 10.0, 20.0, 20.0, 30.0);
+        let screen = pdf::screen_box(&page, box_, rect);
+        assert!(screen.max.x < 30.0 && screen.min.x > 0.0);
+        assert!(screen.max.y < 30.0 && screen.min.y > 0.0);
+    }
+
+    #[test]
     fn clicks_word_to_seek() {
         let doc = PdfBook {
-            path: PathBuf::from("test.pdf"),
             pages: vec![PageLayout {
                 width: 600.0,
                 height: 800.0,
                 rotation: 0,
+                source_width: 600.0,
+                source_height: 800.0,
             }],
             text: "Hello world".into(),
             chars: vec![(6, 7, CharBox::glyph(0, 70.0, 20.0, 80.0, 30.0))],
@@ -2160,7 +2249,7 @@ mod smoke {
     #[ignore = "manual: needs the fixture PDF in the repo"]
     fn highlights_the_whole_symbol() {
         let pdfium = pdf::pdfium().unwrap();
-        let doc = pdf::open(&pdfium, Path::new("pg57- mst374-handbook.pdf")).unwrap();
+        let (doc, _) = pdf::open(pdfium, Path::new("pg57- mst374-handbook.pdf")).unwrap();
         let at = doc.text.rfind("y bar sub i").unwrap();
         let (start, end) = crate::text::sentence_spans(&doc.text)
             .into_iter()
@@ -2209,7 +2298,7 @@ mod smoke {
     #[test]
     fn speed_one_passes_the_chunk_through() {
         let samples = Arc::new(vec![0.0, 0.5, -0.5, 1.0]);
-        let source = StretchSource::new(samples, 24_000, 1.0, 2);
+        let source = StretchSource::new(samples, 24_000, 1.0, 2, true);
         assert_eq!(source.collect::<Vec<f32>>(), vec![-0.5, 1.0]);
     }
 
@@ -2225,7 +2314,7 @@ mod smoke {
     fn realtime_stretch_renders_the_whole_chunk_at_each_speed() {
         let rate = 24_000;
         for speed in [0.75f32, 1.5, 2.0] {
-            let out: Vec<f32> = StretchSource::new(tone(4, rate), rate, speed, 0).collect();
+            let out: Vec<f32> = StretchSource::new(tone(4, rate), rate, speed, 0, true).collect();
             let expected = (4 * rate) as f32 / speed;
             assert!(
                 (out.len() as f32 - expected).abs() < expected * 0.05,
@@ -2233,6 +2322,14 @@ mod smoke {
                 out.len()
             );
             assert!(out.iter().all(|v| v.is_finite()), "speed {speed}");
+            // An unprimed source still stretches: only the pre-roll is skipped.
+            let unprimed: Vec<f32> =
+                StretchSource::new(tone(4, rate), rate, speed, 0, false).collect();
+            assert!(
+                (unprimed.len() as f32 - expected).abs() < expected * 0.05,
+                "unprimed speed {speed}: {} frames, expected {expected}",
+                unprimed.len()
+            );
         }
     }
 
@@ -2340,11 +2437,13 @@ mod smoke {
             },
         ];
         save_library_to(&path, &entries);
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "/tmp/one.pdf\nPhysics\t/tmp/two.pdf"
-        );
         assert_eq!(load_library_from(&path), entries);
+        let with_tab = [LibraryEntry {
+            path: PathBuf::from("/tmp/a\tb.pdf"),
+            category: None,
+        }];
+        save_library_to(&path, &with_tab);
+        assert_eq!(load_library_from(&path), with_tab);
         // Old library.txt files have one bare path per line.
         fs::write(&path, "/tmp/one.pdf\n/tmp/two.pdf").unwrap();
         assert_eq!(
@@ -2381,8 +2480,8 @@ mod smoke {
             .and_then(|s| s.parse().ok())
             .unwrap_or(5);
         let pdfium = pdf::pdfium().unwrap();
-        let document = pdf::open(&pdfium, Path::new(&path)).unwrap();
-        let (rgba, w, h) = pdf::render_page(&pdfium, Path::new(&path), 0, 720.0).unwrap();
+        let (document, doc) = pdf::open(pdfium, Path::new(&path)).unwrap();
+        let (rgba, w, h) = pdf::render_page(doc, 0, 720.0).unwrap();
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         let ink = rgba
             .chunks_exact(4)
@@ -2396,7 +2495,8 @@ mod smoke {
             .collect();
         println!("extracted {} chars from {path}", document.text.len());
         sentences.truncate(limit);
-        let book = voice::prepare(Path::new(&path), &sentences, |_| {}).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let book = voice::prepare(Path::new(&path), &sentences, &cancel, |_| {}).unwrap();
         println!(
             "sample rate: {}, duration: {:.2}s, sentences: {}",
             book.sample_rate,

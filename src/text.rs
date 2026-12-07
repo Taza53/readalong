@@ -66,9 +66,18 @@ fn trim_span(text: &str, start: usize, end: usize) -> (usize, usize) {
 pub fn word_spans(sentence: &str) -> Vec<WordSpan> {
     let mut words = Vec::new();
     let mut current: Option<(usize, usize)> = None;
-    for (i, c) in sentence.char_indices() {
+    let mut chars = sentence.char_indices().peekable();
+    let mut prev: Option<char> = None;
+    while let Some((i, c)) = chars.next() {
         let is_word = c.is_alphanumeric();
-        let is_glue = matches!(c, '\'' | '-') && current.is_some();
+        // A dot between digits is part of the number ("3.14"), not a boundary.
+        let decimal = c == '.'
+            && current.is_some()
+            && prev.is_some_and(|p| p.is_ascii_digit())
+            && chars.peek().is_some_and(|(_, next)| next.is_ascii_digit());
+        let is_glue = matches!(c, '\'' | '\u{2019}' | '\u{02bc}' | '-' | '\u{2011}' | '\u{2012}' | '\u{2013}') && current.is_some()
+            || decimal;
+        prev = Some(c);
         if is_word || is_glue {
             match &mut current {
                 Some((_, end)) => *end = i + c.len_utf8(),
@@ -151,5 +160,25 @@ mod tests {
             vec!["Hello", "don't", "stop"]
         );
         assert_eq!(&"Hello, don't stop."[words[2].start..words[2].end], "stop");
+    }
+
+    #[test]
+    fn decimals_stay_one_word() {
+        let words = word_spans("The value is 3.14 today.");
+        assert_eq!(
+            words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            ["The", "value", "is", "3.14", "today"]
+        );
+        // A sentence-ending dot still ends the word.
+        assert_eq!(word_spans("Pi is 3.")[2].text, "3");
+    }
+
+    #[test]
+    fn curly_apostrophes_and_unicode_hyphens_stay_inside_words() {
+        let words = word_spans("don’t well‑known");
+        assert_eq!(
+            words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            ["don’t", "well‑known"]
+        );
     }
 }

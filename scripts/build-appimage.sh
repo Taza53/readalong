@@ -92,6 +92,10 @@ here=$(dirname "$(readlink -f "$0")")
 export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$here/usr/bin:$PATH"
 export ESPEAK_DATA_PATH="$here/usr/lib/espeak-ng-data"
+if [[ "${READALONG_TTS:-}" == "cpu" ]]; then
+  echo "This AppImage only ships the WebGPU backend; CPU mode needs the sherpa models from scripts/setup-models.sh." >&2
+  exit 1
+fi
 models="${XDG_DATA_HOME:-$HOME/.local/share}/readalong/models"
 mkdir -p "$models"
 

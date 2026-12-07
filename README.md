@@ -56,7 +56,9 @@ the `espeak-ng` CLI with its library closure, and the trimmed
 model set the app actually loads (encoder/decoder ONNX, tokenizer, voice pack,
 lexicons, MFA aligner, pdfium). The unpatched model variants and the sherpa
 multi-lang ONNX are never loaded and stay out. The WebGPU backend needs no
-service. On first launch the
+service. `READALONG_TTS=cpu` is not available from the AppImage: its sherpa
+backend needs `model.onnx` and `voices.bin`, which are not bundled.
+On first launch the
 AppRun script links the bundled read-only models into
 `~/.local/share/readalong/models` and copies the MFA dir there, because the
 aligner lexicon is written next to it. Requires `scripts/setup-models.sh` to have
