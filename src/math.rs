@@ -220,7 +220,7 @@ fn greek(c: char) -> Option<&'static str> {
         'β' => "beta",
         'γ' => "gamma",
         'δ' => "delta",
-        'Δ' => "capital delta",
+        'Δ' | '∆' => "capital delta",
         'ε' => "epsilon",
         'ζ' => "zeta",
         'η' => "eta",
@@ -229,9 +229,9 @@ fn greek(c: char) -> Option<&'static str> {
         'κ' => "kappa",
         'λ' => "lambda",
         'Λ' => "capital lambda",
-        'μ' => "mu",
+        'μ' | 'µ' => "mu",
         'ν' => "nu",
-        'ξ' => "xi",
+        'ξ' | 'Ξ' => "xi",
         'π' => "pi",
         'Π' => "capital pi",
         'ρ' => "rho",
@@ -239,13 +239,13 @@ fn greek(c: char) -> Option<&'static str> {
         'Σ' | '∑' => "sum",
         'τ' => "tau",
         'υ' => "upsilon",
-        'φ' => "phi",
+        'φ' | 'ϕ' => "phi",
         'Φ' => "capital phi",
         'χ' => "chi",
         'ψ' => "psi",
         'Ψ' => "capital psi",
         'ω' => "omega",
-        'Ω' => "capital omega",
+        'Ω' | 'Ω' => "capital omega",
         _ => return None,
     })
 }
@@ -601,6 +601,12 @@ mod tests {
             text,
             "sigma sub one plus x squared is approximately equal to sum"
         );
+    }
+
+    #[test]
+    fn greek_glyph_variants_are_spoken_as_letters() {
+        // pg5-7handbook.pdf draws µ, ϕ, Ξ and Ω from non-Greek Unicode blocks.
+        assert_eq!(speak_str("µϕΞΩ∆"), "mu phi xi capital omega capital delta");
     }
 
     fn speak_str(s: &str) -> String {

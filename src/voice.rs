@@ -602,6 +602,8 @@ fn cache_key(pdf: &Path, sentences: &[(String, usize)]) -> u64 {
     // Grouped WebGPU calls move word timings, so old audio cannot be reused.
     if crate::webgpu_tts::enabled() {
         "grouped-v1".hash(&mut hasher);
+        // "xi" now says the Greek letter instead of the Roman numeral XI.
+        "xi-is-a-letter".hash(&mut hasher);
     }
     pdf_id(pdf).hash(&mut hasher);
     // Audio differs per backend, so never reuse one backend's cache for another.

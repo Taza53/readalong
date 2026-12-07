@@ -61,6 +61,21 @@ struct Pronunciation {
     mfa: Vec<String>,
 }
 
+/// The v1.0 en-US lexicon reads "xi" as the Roman numeral XI ("Roman eleven").
+/// Patch it to the Greek letter's pronunciation, which the aligner lexicon
+/// already has, so synthesis and word timing agree.
+fn correct_kokoro_lexicon(kokoro: &mut Lexicon, scheme: Scheme) {
+    if scheme == Scheme::KokoroV1_0 {
+        kokoro.words.insert(
+            "xi".into(),
+            ["ɛ", "k", "s", "a", "ɪ"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+}
+
 /// Which Kokoro model the phoneme stream is built for. The v1.0 ONNX model was
 /// trained on espeak-ng IPA and Kokoro's own en-US lexicon (`ɚ`, `ː`, `aʊ` as
 /// two phones); the multi-lang model uses its own scheme (`əɹ`, no length
@@ -124,7 +139,8 @@ impl Phonemizer {
                 (kokoro.join("lexicon-us-en.txt"), token_chars(&raw))
             }
         };
-        let kokoro = Lexicon::load(&lexicon)?;
+        let mut kokoro = Lexicon::load(&lexicon)?;
+        correct_kokoro_lexicon(&mut kokoro, scheme);
         let mfa = Lexicon::load(&mfa_dir.join("lexicon.txt"))?;
         let espeak = Command::new("espeak-ng")
             .arg("--version")
@@ -1014,6 +1030,7 @@ mod tests {
         assert_eq!(say(&mut p, "errors"), "ˈɛɹɚz");
         assert_eq!(say(&mut p, "previous"), "pɹˈiːviəs");
         assert_eq!(say(&mut p, "parameters"), "pɚɹˈæmɪɾɚz");
+        assert_eq!(say(&mut p, "xi"), "ɛksaɪ");
     }
 
     #[test]
@@ -1044,6 +1061,22 @@ mod tests {
         assert_eq!(lex.get("a").map(|p| p.join(" ")).as_deref(), Some("ˈ e ɪ"));
         assert_eq!(lex.get("lot"), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v1_0_lexicon_pronounces_xi_as_a_greek_letter() {
+        let mut v10 = Lexicon::default();
+        v10.words.insert("xi".into(), vec!["roman".into()]);
+        correct_kokoro_lexicon(&mut v10, Scheme::KokoroV1_0);
+        assert_eq!(
+            v10.get("xi").map(|p| p.join(" ")).as_deref(),
+            Some("ɛ k s a ɪ")
+        );
+        // The multi-lang lexicon already has a Greek pronunciation for "xi".
+        let mut multi = Lexicon::default();
+        multi.words.insert("xi".into(), vec!["z".into()]);
+        correct_kokoro_lexicon(&mut multi, Scheme::MultiLang);
+        assert_eq!(multi.get("xi").map(|p| p.join(" ")).as_deref(), Some("z"));
     }
 
     #[test]

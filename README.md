@@ -37,8 +37,15 @@ cargo run --release -- /path/to/book.pdf 8        # preview first 8 sentences
 ```
 
 Type an absolute PDF path or drag a PDF onto the window, then press **Load**.
-Opened PDFs stay in the sidebar library across restarts. Click **clear** beside
-a library entry to delete only that PDF's audio cache; the PDF itself is kept.
+Opened PDFs stay in the sidebar library across restarts; the filter above the
+list searches file names and categories. Press **?** for the shortcut sheet:
+**Space** plays/pauses, **←/→** step sentences, **Page Up/Down** scroll,
+**-/+** changes speed, and **Ctrl+B** toggles the sidebar. The top bar shows the
+current page and sentence, with a hairline progress indicator while audio is
+generated.
+
+Use a library entry's **⋯** menu → **Delete audio…** to remove only that PDF's
+audio cache; the PDF itself is kept.
 Scanned/image-only PDFs report that no text was found; OCR is not in scope.
 Audio is generated and cached in 50-sentence chunks, and each decode group goes to
 the player as soon as it finishes, so playback starts a few seconds after loading.

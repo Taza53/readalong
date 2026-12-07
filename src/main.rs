@@ -7,8 +7,8 @@ mod webgpu_tts;
 
 use eframe::egui;
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Vec2,
-    Visuals,
+    Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, Rect, RichText, Stroke,
+    Vec2, Visuals,
 };
 use pdf::{CharBox, PdfBook, PdfDocument};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
@@ -155,6 +155,26 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Case-insensitive match on the visible library label, not the full path.
+fn library_matches(entry: &LibraryEntry, filter: &str) -> bool {
+    let needle = filter.trim().to_lowercase();
+    needle.is_empty()
+        || file_name(&entry.path).to_lowercase().contains(&needle)
+        || entry
+            .category
+            .as_deref()
+            .is_some_and(|category| category.to_lowercase().contains(&needle))
+}
+
+/// Nearest available rate in the requested direction, clamped at both ends.
+fn speed_step(current: f32, direction: isize) -> f32 {
+    let index = SPEEDS
+        .iter()
+        .position(|&rate| (rate - current).abs() < 0.01)
+        .unwrap_or(1);
+    SPEEDS[(index as isize + direction).clamp(0, SPEEDS.len() as isize - 1) as usize]
 }
 
 /// Tabs are the on-disk separator and newlines the record separator.
@@ -344,6 +364,10 @@ struct ReadAlong {
     sidebar_open: bool,
     speed: f32,
     library: Vec<LibraryEntry>,
+    library_filter: String,
+    /// Sentences finished / total while audio is being generated.
+    progress: Option<(usize, usize)>,
+    help_open: bool,
     confirm_delete: Option<PathBuf>,
     info: Option<PathBuf>,
     /// Path whose category is being edited, plus the new-category name buffer.
@@ -414,6 +438,9 @@ impl ReadAlong {
             sidebar_open: true,
             speed: 1.0,
             library: load_library(),
+            library_filter: String::new(),
+            progress: None,
+            help_open: false,
             confirm_delete: None,
             info: None,
             category_prompt: None,
@@ -448,6 +475,7 @@ impl ReadAlong {
         }
         self.status = "Opening PDF...".to_string();
         self.warning = None;
+        self.progress = None;
         self.book = None;
         self.document = None;
         self.pdf_document = None;
@@ -564,6 +592,7 @@ impl ReadAlong {
         for msg in messages {
             match msg {
                 PrepareMsg::Progress(done, total) => {
+                    self.progress = Some((done, total));
                     if let Some(book) = &self.book {
                         self.status = format!(
                             "Ready: {} sentences (generating {done}/{total})",
@@ -573,7 +602,10 @@ impl ReadAlong {
                         self.status = format!("Synthesizing and aligning: {done}/{total}");
                     }
                 }
-                PrepareMsg::Chunk { book, done, total } => self.add_chunk(book, done, total),
+                PrepareMsg::Chunk { book, done, total } => {
+                    self.progress = Some((done, total));
+                    self.add_chunk(book, done, total);
+                }
                 PrepareMsg::Warning(warning) => self.warning = Some(warning),
                 PrepareMsg::Done(Ok(book)) => {
                     let sentences = book.sentences.len();
@@ -594,17 +626,20 @@ impl ReadAlong {
                     }
                     self.status = format!("Ready: {sentences} sentences{note}");
                     self.receiver = None;
+                    self.progress = None;
                     self.last_scrolled = None;
                     self.hl_anim = None;
                 }
                 PrepareMsg::Done(Err(e)) => {
                     self.status = e;
                     self.receiver = None;
+                    self.progress = None;
                 }
             }
         }
         if disconnected && self.receiver.is_some() {
             self.receiver = None;
+            self.progress = None;
             self.status = "Synthesis stopped unexpectedly. Try loading again.".to_string();
         }
         let timing = webgpu_tts::timing().since(base);
@@ -634,7 +669,11 @@ impl ReadAlong {
     }
 
     fn set_speed(&mut self, speed: f32) {
-        if (speed - self.speed).abs() < 0.01 || self.play_chunks.is_empty() {
+        if (speed - self.speed).abs() < 0.01 {
+            return;
+        }
+        if self.play_chunks.is_empty() {
+            self.status = "Load a PDF first.".to_string();
             return;
         }
         let at = book_time(self.position(), self.speed);
@@ -709,7 +748,10 @@ impl ReadAlong {
     }
 
     fn skip(&mut self, delta: isize) {
-        let Some(book) = &self.book else { return };
+        let Some(book) = &self.book else {
+            self.status = "Load a PDF first.".to_string();
+            return;
+        };
         let current = active(book, book_time(self.position(), self.speed)).0 as isize;
         let target = (current + delta).clamp(0, book.sentences.len() as isize - 1) as usize;
         let at = book.sentences[target].start;
@@ -741,6 +783,7 @@ impl ReadAlong {
         self.chunk_starts.clear();
         self.last_scrolled = None;
         self.hl_anim = None;
+        self.progress = None;
         self.status = "Document closed.".to_string();
     }
 
@@ -754,6 +797,7 @@ impl ReadAlong {
         match voice::clear_cache(pdf) {
             Ok(()) => {
                 self.timings.remove(pdf);
+                self.progress = None;
                 if Path::new(&self.path) == pdf {
                     self.stop();
                     self.book = None;
@@ -1329,11 +1373,47 @@ impl eframe::App for ReadAlong {
                 self.sidebar_open = false;
             }
         }
-        // Space is the play key; egui hands it to a focused widget instead.
-        if ctx.input(|i| i.key_pressed(egui::Key::Space))
-            && ctx.memory(|mem| mem.focused().is_none())
-        {
-            self.toggle();
+        let modal_open = self.info.is_some()
+            || self.confirm_delete.is_some()
+            || self.category_prompt.is_some()
+            || self.help_open;
+        // egui hands keys to a focused widget, so global shortcuts only apply
+        // when nothing owns focus.
+        if !modal_open && ctx.memory(|mem| mem.focused().is_none()) {
+            let keys = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Questionmark),
+                    i.key_pressed(egui::Key::B) && i.modifiers.ctrl,
+                )
+            });
+            if keys.0 {
+                self.toggle();
+            }
+            if keys.1 {
+                self.skip(-1);
+            }
+            if keys.2 {
+                self.skip(1);
+            }
+            if keys.3 {
+                let rate = speed_step(self.speed, -1);
+                self.set_speed(rate);
+            }
+            if keys.4 {
+                let rate = speed_step(self.speed, 1);
+                self.set_speed(rate);
+            }
+            if keys.5 {
+                self.help_open = true;
+            }
+            if keys.6 {
+                self.sidebar_open = !self.sidebar_open;
+            }
         }
         if let Some(slide) = &mut self.hl_anim {
             slide.3 = (slide.3 + ctx.input(|i| i.stable_dt) / 0.14).min(1.0);
@@ -1341,7 +1421,11 @@ impl eframe::App for ReadAlong {
                 ctx.request_repaint();
             }
         }
-        if self.info.is_some() || self.confirm_delete.is_some() || self.category_prompt.is_some() {
+        if self.info.is_some()
+            || self.confirm_delete.is_some()
+            || self.category_prompt.is_some()
+            || self.help_open
+        {
             if self.dialog_t < 1.0 {
                 self.dialog_t = (self.dialog_t + ctx.input(|i| i.stable_dt) / 0.14).min(1.0);
                 ctx.request_repaint();
@@ -1394,11 +1478,25 @@ impl eframe::App for ReadAlong {
                     ui.add_space(32.0);
                     ui.label(RichText::new("Library").color(MUTED).size(12.0).strong());
                     ui.add_space(8.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.library_filter)
+                            .hint_text("Filter by name or category")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(8.0);
+                    let entries: Vec<LibraryEntry> = self
+                        .library
+                        .iter()
+                        .filter(|entry| library_matches(entry, &self.library_filter))
+                        .cloned()
+                        .collect();
                     if self.library.is_empty() {
                         ui.label(RichText::new("No PDFs added yet").color(MUTED).size(13.0));
+                    } else if entries.is_empty() {
+                        ui.label(RichText::new("No matching PDFs").color(MUTED).size(13.0));
                     } else {
                         let mut groups: Vec<(Option<String>, Vec<LibraryEntry>)> = Vec::new();
-                        for entry in self.library.clone() {
+                        for entry in entries {
                             if let Some((_, entries)) = groups
                                 .iter_mut()
                                 .find(|(category, _)| *category == entry.category)
@@ -1471,6 +1569,37 @@ impl eframe::App for ReadAlong {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(PANEL).stroke(Stroke::NONE))
             .show(ui, |ui| {
+                let mut position = self.position();
+                let book_position = book_time(position, self.speed);
+                let (current_sentence, current_word) = self
+                    .book
+                    .as_ref()
+                    .map(|book| active(book, book_position))
+                    .unwrap_or((0, None));
+                let pages = self
+                    .document
+                    .as_ref()
+                    .map(|d| d.pages.clone())
+                    .unwrap_or_default();
+                let has_document = self.document.is_some();
+                let (sentence_boxes, word_boxes) =
+                    self.highlight_boxes(current_sentence, current_word);
+                let first_active_box = self.first_active_box(current_sentence);
+                let sentence_fill = Color32::from_rgba_unmultiplied(
+                    SENTENCE_HL.r(),
+                    SENTENCE_HL.g(),
+                    SENTENCE_HL.b(),
+                    150,
+                );
+                let word_fill =
+                    Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
+                let duration = self
+                    .book
+                    .as_ref()
+                    .map(|b| b.duration / self.speed)
+                    .unwrap_or(1.0);
+                let status = self.status.clone();
+
                 egui::Panel::top("docbar")
                     .exact_size(64.0)
                     .resizable(false)
@@ -1512,40 +1641,59 @@ impl eframe::App for ReadAlong {
                                 {
                                     self.close_document();
                                 }
+                                ui.add_space(6.0);
+                                let help = tone(
+                                    ui,
+                                    Color32::TRANSPARENT,
+                                    WIDGET_HOVER,
+                                    WIDGET_ACTIVE,
+                                    |ui| {
+                                        ui.add(
+                                            Button::new(RichText::new("?").color(MUTED).size(13.0))
+                                                .min_size(Vec2::splat(26.0))
+                                                .corner_radius(CornerRadius::same(13)),
+                                        )
+                                        .on_hover_text("Keyboard shortcuts (?)")
+                                        .clicked()
+                                    },
+                                );
+                                if help {
+                                    self.help_open = true;
+                                }
+                                ui.add_space(10.0);
+                                if let (Some(book), Some(box_)) = (&self.book, first_active_box) {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Page {} / {}   ·   Sentence {} / {}",
+                                            box_.page + 1,
+                                            pages.len(),
+                                            current_sentence + 1,
+                                            book.sentences.len()
+                                        ))
+                                        .color(MUTED)
+                                        .size(12.0),
+                                    );
+                                }
                             });
                         });
+                        // A hairline under the bar keeps generation progress
+                        // visible even when the status text has to truncate.
+                        if let Some((done, total)) = self.progress {
+                            let rect = ui.max_rect();
+                            let fraction = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    egui::pos2(rect.left(), rect.bottom() - 2.0),
+                                    egui::pos2(
+                                        rect.left() + rect.width() * fraction,
+                                        rect.bottom(),
+                                    ),
+                                ),
+                                CornerRadius::ZERO,
+                                ACCENT,
+                            );
+                        }
                     });
-
-                let mut position = self.position();
-                let book_position = book_time(position, self.speed);
-                let (current_sentence, current_word) = self
-                    .book
-                    .as_ref()
-                    .map(|book| active(book, book_position))
-                    .unwrap_or((0, None));
-                let pages = self
-                    .document
-                    .as_ref()
-                    .map(|d| d.pages.clone())
-                    .unwrap_or_default();
-                let has_document = self.document.is_some();
-                let (sentence_boxes, word_boxes) =
-                    self.highlight_boxes(current_sentence, current_word);
-                let first_active_box = self.first_active_box(current_sentence);
-                let sentence_fill = Color32::from_rgba_unmultiplied(
-                    SENTENCE_HL.r(),
-                    SENTENCE_HL.g(),
-                    SENTENCE_HL.b(),
-                    150,
-                );
-                let word_fill =
-                    Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
-                let duration = self
-                    .book
-                    .as_ref()
-                    .map(|b| b.duration / self.speed)
-                    .unwrap_or(1.0);
-                let status = self.status.clone();
 
                 // An opaque strip below the page. A floating translucent
                 // panel let the PDF text ghost through the controls, and egui
@@ -1652,10 +1800,14 @@ impl eframe::App for ReadAlong {
                                     );
                                 });
                                 // Feedback belongs next to the control it describes.
-                                if ui.available_width() > 240.0 {
+                                // Truncate it rather than dropping it on narrow windows.
+                                if !status.is_empty() {
                                     ui.add_space(12.0);
-                                    ui.label(
-                                        RichText::new(status.as_str()).color(MUTED).size(12.0),
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(status.as_str()).color(MUTED).size(12.0),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             });
@@ -1837,6 +1989,7 @@ impl eframe::App for ReadAlong {
         self.delete_dialog(ui.ctx());
         self.info_dialog(ui.ctx());
         self.category_dialog(ui.ctx());
+        self.help_dialog(ui.ctx());
     }
 }
 
@@ -1904,6 +2057,55 @@ impl ReadAlong {
             });
         if close || response.should_close() {
             self.confirm_delete = None;
+        }
+    }
+
+    fn help_dialog(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let mut close = false;
+        let t = self.dialog_t;
+        let response = egui::Modal::new(egui::Id::unique("shortcuts"))
+            .frame(dialog_frame(ctx, t))
+            .backdrop_color(dialog_backdrop(t))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Keyboard shortcuts").strong().size(15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if glyph_button(ui, Glyph::Close, MUTED).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                egui::Grid::new("shortcut-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        for (key, action) in [
+                            ("Space", "Play / pause"),
+                            ("Left / Right", "Previous / next sentence"),
+                            ("Page Up / Down", "Scroll the page"),
+                            ("- / +", "Slower / faster"),
+                            ("Ctrl+B", "Show / hide the library"),
+                            ("?", "This list"),
+                        ] {
+                            ui.label(RichText::new(key).monospace().size(12.0));
+                            ui.label(RichText::new(action).color(TEXT_SOFT).size(12.0));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Shortcuts pause while a text field has focus.")
+                        .color(MUTED)
+                        .size(11.0),
+                );
+            });
+        if close || response.should_close() {
+            self.help_open = false;
         }
     }
 
@@ -2397,6 +2599,31 @@ mod smoke {
     fn formats_current_and_total_time() {
         assert_eq!(format_time(2.4), "0:02");
         assert_eq!(format_time(65.0), "1:05");
+    }
+
+    #[test]
+    fn library_filter_matches_names_and_categories() {
+        let physics = LibraryEntry {
+            path: PathBuf::from("/tmp/Handbook.pdf"),
+            category: Some("Physics".into()),
+        };
+        let notes = LibraryEntry {
+            path: PathBuf::from("/tmp/notes.pdf"),
+            category: None,
+        };
+        assert!(library_matches(&physics, "  "));
+        assert!(library_matches(&physics, "handbook"));
+        assert!(library_matches(&physics, "PHYSICS"));
+        assert!(!library_matches(&physics, "notes"));
+        assert!(!library_matches(&notes, "physics"));
+    }
+
+    #[test]
+    fn speed_step_clamps_to_the_available_rates() {
+        assert_eq!(speed_step(1.0, 1), 1.25);
+        assert_eq!(speed_step(1.0, -1), 0.75);
+        assert_eq!(speed_step(0.75, -1), 0.75);
+        assert_eq!(speed_step(2.0, 1), 2.0);
     }
 
     #[test]
