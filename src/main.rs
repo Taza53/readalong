@@ -40,6 +40,35 @@ const ACCENT_PRESS: Color32 = Color32::from_rgb(60, 62, 186);
 // Indigo-family tints so the highlight and the accent read as one system.
 const SENTENCE_HL: Color32 = Color32::from_rgb(222, 224, 255);
 const WORD_HL: Color32 = Color32::from_rgb(172, 174, 254);
+// Amber for other matches, cyan for the current one: both read apart from
+// the indigo karaoke marker, and cyan picks out the active match at a glance.
+const MATCH_HL: Color32 = Color32::from_rgb(226, 176, 74);
+const MATCH_ACTIVE_HL: Color32 = Color32::from_rgb(64, 196, 220);
+
+/// Page highlights need their own palette on inverted paper: the light fills
+/// wash out against black and leave the (now pale) glyphs hard to read.
+fn highlight_colors(dark: bool) -> (Color32, Color32, Color32, Color32) {
+    if dark {
+        (
+            Color32::from_rgba_unmultiplied(74, 80, 168, 120),
+            Color32::from_rgba_unmultiplied(112, 120, 232, 165),
+            Color32::from_rgba_unmultiplied(190, 130, 40, 150),
+            Color32::from_rgba_unmultiplied(40, 168, 200, 190),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(SENTENCE_HL.r(), SENTENCE_HL.g(), SENTENCE_HL.b(), 150),
+            Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170),
+            Color32::from_rgba_unmultiplied(MATCH_HL.r(), MATCH_HL.g(), MATCH_HL.b(), 110),
+            Color32::from_rgba_unmultiplied(
+                MATCH_ACTIVE_HL.r(),
+                MATCH_ACTIVE_HL.g(),
+                MATCH_ACTIVE_HL.b(),
+                185,
+            ),
+        )
+    }
+}
 const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +195,44 @@ fn library_matches(entry: &LibraryEntry, filter: &str) -> bool {
             .category
             .as_deref()
             .is_some_and(|category| category.to_lowercase().contains(&needle))
+}
+
+/// Case-insensitive occurrences of `needle` as byte ranges into `text`, so a
+/// match indexes the same glyph boxes the page highlights use. Overlaps count.
+fn find_matches(text: &str, needle: &str) -> Vec<(usize, usize)> {
+    let pattern: Vec<char> = needle.to_lowercase().chars().collect();
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    // Lowercasing can expand a char (İ), so keep each folded char paired with
+    // the byte span of the original char it came from.
+    let chars: Vec<(usize, char, usize)> = text
+        .char_indices()
+        .flat_map(|(i, c)| {
+            let len = c.len_utf8();
+            c.to_lowercase().map(move |folded| (i, folded, len))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for start in 0..chars.len().saturating_sub(pattern.len() - 1) {
+        if chars[start..start + pattern.len()]
+            .iter()
+            .zip(&pattern)
+            .all(|((_, c, _), p)| *c == *p)
+        {
+            let (first, _, _) = chars[start];
+            let (last, _, len) = chars[start + pattern.len() - 1];
+            out.push((first, last + len));
+        }
+    }
+    out
+}
+
+fn step_index(index: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    ((index as isize + delta).rem_euclid(len as isize)) as usize
 }
 
 /// Nearest available rate in the requested direction, clamped at both ends.
@@ -368,6 +435,17 @@ struct ReadAlong {
     /// Sentences finished / total while audio is being generated.
     progress: Option<(usize, usize)>,
     help_open: bool,
+    search_open: bool,
+    search_focus: bool,
+    search_query: String,
+    /// Byte ranges in the open document's extracted text.
+    search_matches: Vec<(usize, usize)>,
+    search_index: usize,
+    search_scroll: bool,
+    /// View-only page settings: zoom relative to fit-width, crisper ink, dark paper.
+    zoom: f32,
+    contrast: bool,
+    dark_page: bool,
     confirm_delete: Option<PathBuf>,
     info: Option<PathBuf>,
     /// Path whose category is being edited, plus the new-category name buffer.
@@ -441,6 +519,15 @@ impl ReadAlong {
             library_filter: String::new(),
             progress: None,
             help_open: false,
+            search_open: false,
+            search_focus: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
+            search_scroll: false,
+            zoom: 1.0,
+            contrast: true,
+            dark_page: false,
             confirm_delete: None,
             info: None,
             category_prompt: None,
@@ -479,6 +566,9 @@ impl ReadAlong {
         self.book = None;
         self.document = None;
         self.pdf_document = None;
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.search_scroll = false;
         self.textures.clear();
         self.play_chunks.clear();
         self.chunk_starts.clear();
@@ -515,6 +605,7 @@ impl ReadAlong {
         }
         self.pdf_document = Some(pdf_document);
         self.document = Some(document);
+        self.refresh_search();
         if !self.library.iter().any(|entry| entry.path == path) {
             self.library.push(LibraryEntry {
                 path: path.clone(),
@@ -778,12 +869,15 @@ impl ReadAlong {
         self.book = None;
         self.document = None;
         self.pdf_document = None;
+        self.search_open = false;
+        self.search_scroll = false;
         self.textures.clear();
         self.play_chunks.clear();
         self.chunk_starts.clear();
         self.last_scrolled = None;
         self.hl_anim = None;
         self.progress = None;
+        self.refresh_search();
         self.status = "Document closed.".to_string();
     }
 
@@ -812,6 +906,7 @@ impl ReadAlong {
                 } else {
                     self.status = format!("Cache cleared for {name}.");
                 }
+                self.refresh_search();
             }
             Err(e) => self.status = format!("Could not clear cache: {e:#}"),
         }
@@ -827,6 +922,35 @@ impl ReadAlong {
             entry.category = category;
         }
         save_library(&self.library);
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.5, 2.5);
+    }
+
+    fn toggle_contrast(&mut self) {
+        self.contrast = !self.contrast;
+        self.textures.clear();
+    }
+
+    fn toggle_dark_page(&mut self) {
+        self.dark_page = !self.dark_page;
+        self.textures.clear();
+    }
+
+    fn refresh_search(&mut self) {
+        self.search_matches = self
+            .document
+            .as_ref()
+            .map(|doc| find_matches(&doc.text, &self.search_query))
+            .unwrap_or_default();
+        self.search_index = 0;
+        self.search_scroll = !self.search_matches.is_empty();
+    }
+
+    fn move_search(&mut self, delta: isize) {
+        self.search_index = step_index(self.search_index, delta, self.search_matches.len());
+        self.search_scroll = !self.search_matches.is_empty();
     }
 
     fn library_row(&mut self, ui: &mut egui::Ui, entry: LibraryEntry) {
@@ -962,6 +1086,15 @@ impl ReadAlong {
             .and_then(|i| cluster_range(document, sentence, base, i))
             .map(|(start, end)| merge_line_boxes(&document.boxes(base + start, base + end)))
             .unwrap_or_default();
+        // One sentence can span a whole table. Keep its background band to the
+        // current word's line segment instead of painting every row and column.
+        let all = match union_box(&current) {
+            Some(target) => all
+                .into_iter()
+                .filter(|b| same_segment(*b, target))
+                .collect(),
+            None => all,
+        };
         (all, current)
     }
 
@@ -1001,8 +1134,13 @@ impl ReadAlong {
             self.textures.clear();
             self.texture_width = width;
         }
-        let (rgba, w, h) =
+        let (mut rgba, w, h) =
             pdf::render_page(*self.pdf_document.as_ref()?, page, width as f32).ok()?;
+        let mut ink = ink_mask(&rgba);
+        if self.contrast || self.dark_page {
+            tune_page(&mut rgba, self.contrast, self.dark_page);
+            tune_page(&mut ink, self.contrast, self.dark_page);
+        }
         let size = [w as usize, h as usize];
         let page_texture = ctx.load_texture(
             format!("page-{page}"),
@@ -1011,7 +1149,7 @@ impl ReadAlong {
         );
         let ink_texture = ctx.load_texture(
             format!("ink-{page}"),
-            egui::ColorImage::from_rgba_unmultiplied(size, &ink_mask(&rgba)),
+            egui::ColorImage::from_rgba_unmultiplied(size, &ink),
             egui::TextureOptions::LINEAR,
         );
         let textures = (page_texture, ink_texture);
@@ -1020,7 +1158,8 @@ impl ReadAlong {
     }
 }
 
-/// Collapses glyph boxes on the same PDF line into one strip, including spaces.
+/// Collapses neighbouring glyph boxes on the same PDF line into one strip,
+/// including the small gaps that are word spaces.
 fn merge_line_boxes(boxes: &[CharBox]) -> Vec<CharBox> {
     let mut lines: Vec<(usize, f32, f32, CharBox)> = Vec::new();
     for &b in boxes {
@@ -1029,10 +1168,15 @@ fn merge_line_boxes(boxes: &[CharBox]) -> Vec<CharBox> {
         // font whose box spans the whole line height must not reach the line
         // below: 5pt is wider than one printed line's own glyph spread.
         let tolerance = ((b.ink_top - b.ink_bottom).abs() * 0.6).clamp(1.5, 5.0);
+        let gap_limit = (tolerance * 2.0).clamp(4.0, 10.0);
         if let Some((_, line_center, line_tolerance, merged)) = lines
             .iter_mut()
-            .filter(|(page, line_center, line_tolerance, _)| {
-                *page == b.page && (center - *line_center).abs() <= line_tolerance.max(tolerance)
+            .filter(|(page, line_center, line_tolerance, merged)| {
+                *page == b.page
+                    && (center - *line_center).abs() <= line_tolerance.max(tolerance)
+                    // A table's columns share a line but are far apart; a strip
+                    // must not bridge them and paint the whole row.
+                    && (b.left - merged.right).max(merged.left - b.right) <= gap_limit
             })
             .min_by(|a, other| (a.1 - center).abs().total_cmp(&(other.1 - center).abs()))
         {
@@ -1047,6 +1191,22 @@ fn merge_line_boxes(boxes: &[CharBox]) -> Vec<CharBox> {
         }
     }
     lines.into_iter().map(|(_, _, _, b)| b).collect()
+}
+
+/// Highlighted glyphs are redrawn as several small clips. One union would
+/// repaint every glyph inside the bounding box, multiplying the ink contrast.
+fn ink_clip_boxes(boxes: &[CharBox], page: usize) -> Vec<CharBox> {
+    let on_page: Vec<CharBox> = boxes.iter().copied().filter(|b| b.page == page).collect();
+    merge_line_boxes(&on_page)
+}
+
+/// Same visual line and horizontal segment: a table's columns share a line but
+/// must not light up together.
+fn same_segment(a: CharBox, b: CharBox) -> bool {
+    let center = |c: CharBox| (c.ink_bottom + c.ink_top) * 0.5;
+    a.page == b.page
+        && (center(a) - center(b)).abs() <= 5.0
+        && (a.left - b.right).max(b.left - a.right) <= 6.0
 }
 
 /// A printed symbol like ŷ_i is spoken as several words ("y bar sub i"), so the
@@ -1147,6 +1307,29 @@ fn ink_mask(rgba: &[u8]) -> Vec<u8> {
             ]
         })
         .collect()
+}
+
+/// Stretch ink away from paper gray, then optionally invert for dark reading.
+/// Alpha is untouched, so the mask still clips highlights to the same glyphs.
+fn tune_page(rgba: &mut [u8], contrast: bool, dark: bool) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        let mut rgb = [pixel[0], pixel[1], pixel[2]];
+        for value in &mut rgb {
+            let mut v = *value as f32 / 255.0;
+            if contrast {
+                // Scale ink opacity from the paper end: white stays white, and
+                // every glyph keeps its antialiased shape while getting darker.
+                v = 1.0 - ((1.0 - v) * 1.18).min(1.0);
+            }
+            *value = (v * 255.0).round() as u8;
+        }
+        if dark {
+            for value in &mut rgb {
+                *value = 255 - *value;
+            }
+        }
+        pixel[..3].copy_from_slice(&rgb);
+    }
 }
 
 fn word_at(
@@ -1377,6 +1560,9 @@ impl eframe::App for ReadAlong {
             || self.confirm_delete.is_some()
             || self.category_prompt.is_some()
             || self.help_open;
+        if self.search_open && !modal_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.search_open = false;
+        }
         // egui hands keys to a focused widget, so global shortcuts only apply
         // when nothing owns focus.
         if !modal_open && ctx.memory(|mem| mem.focused().is_none()) {
@@ -1385,10 +1571,16 @@ impl eframe::App for ReadAlong {
                     i.key_pressed(egui::Key::Space),
                     i.key_pressed(egui::Key::ArrowLeft),
                     i.key_pressed(egui::Key::ArrowRight),
-                    i.key_pressed(egui::Key::Minus),
-                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Minus) && !i.modifiers.ctrl,
+                    (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
+                        && !i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Questionmark),
                     i.key_pressed(egui::Key::B) && i.modifiers.ctrl,
+                    i.key_pressed(egui::Key::F) && i.modifiers.ctrl,
+                    i.key_pressed(egui::Key::Minus) && i.modifiers.ctrl,
+                    (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
+                        && i.modifiers.ctrl,
+                    i.key_pressed(egui::Key::D) && i.modifiers.ctrl,
                 )
             });
             if keys.0 {
@@ -1413,6 +1605,19 @@ impl eframe::App for ReadAlong {
             }
             if keys.6 {
                 self.sidebar_open = !self.sidebar_open;
+            }
+            if keys.7 && self.document.is_some() {
+                self.search_open = true;
+                self.search_focus = true;
+            }
+            if keys.8 {
+                self.set_zoom(self.zoom - 0.1);
+            }
+            if keys.9 {
+                self.set_zoom(self.zoom + 0.1);
+            }
+            if keys.10 {
+                self.toggle_dark_page();
             }
         }
         if let Some(slide) = &mut self.hl_anim {
@@ -1585,14 +1790,8 @@ impl eframe::App for ReadAlong {
                 let (sentence_boxes, word_boxes) =
                     self.highlight_boxes(current_sentence, current_word);
                 let first_active_box = self.first_active_box(current_sentence);
-                let sentence_fill = Color32::from_rgba_unmultiplied(
-                    SENTENCE_HL.r(),
-                    SENTENCE_HL.g(),
-                    SENTENCE_HL.b(),
-                    150,
-                );
-                let word_fill =
-                    Color32::from_rgba_unmultiplied(WORD_HL.r(), WORD_HL.g(), WORD_HL.b(), 170);
+                let (sentence_fill, word_fill, match_fill, match_active_fill) =
+                    highlight_colors(self.dark_page);
                 let duration = self
                     .book
                     .as_ref()
@@ -1660,6 +1859,91 @@ impl eframe::App for ReadAlong {
                                 if help {
                                     self.help_open = true;
                                 }
+                                ui.add_space(6.0);
+                                if has_document {
+                                    let find = tone(
+                                        ui,
+                                        Color32::TRANSPARENT,
+                                        WIDGET_HOVER,
+                                        WIDGET_ACTIVE,
+                                        |ui| {
+                                            ui.add(
+                                                Button::new(
+                                                    RichText::new("Find")
+                                                        .color(TEXT_SOFT)
+                                                        .size(12.0),
+                                                )
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .on_hover_text("Find in document (Ctrl+F)")
+                                            .clicked()
+                                        },
+                                    );
+                                    if find {
+                                        self.search_open = true;
+                                        self.search_focus = true;
+                                    }
+                                }
+                                if has_document {
+                                    let view_button = |ui: &mut egui::Ui,
+                                                       label: &str,
+                                                       hover: &str,
+                                                       color: Color32|
+                                     -> bool {
+                                        tone(
+                                            ui,
+                                            Color32::TRANSPARENT,
+                                            WIDGET_HOVER,
+                                            WIDGET_ACTIVE,
+                                            |ui| {
+                                                ui.add(
+                                                    Button::new(
+                                                        RichText::new(label)
+                                                            .color(color)
+                                                            .size(12.0),
+                                                    )
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .on_hover_text(hover)
+                                                .clicked()
+                                            },
+                                        )
+                                    };
+                                    ui.add_space(6.0);
+                                    if view_button(ui, "+", "Zoom in", TEXT_SOFT) {
+                                        self.set_zoom(self.zoom + 0.1);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}%",
+                                            (self.zoom * 100.0).round() as i32
+                                        ))
+                                        .color(MUTED)
+                                        .size(12.0),
+                                    );
+                                    if view_button(ui, "−", "Zoom out", TEXT_SOFT) {
+                                        self.set_zoom(self.zoom - 0.1);
+                                    }
+                                    if view_button(ui, "Fit", "Fit page to window", TEXT_SOFT) {
+                                        self.set_zoom(1.0);
+                                    }
+                                    if view_button(
+                                        ui,
+                                        "Ink",
+                                        "Toggle high-contrast ink",
+                                        if self.contrast { ACCENT_HOVER } else { MUTED },
+                                    ) {
+                                        self.toggle_contrast();
+                                    }
+                                    if view_button(
+                                        ui,
+                                        if self.dark_page { "Light" } else { "Dark" },
+                                        "Toggle dark page (Ctrl+D)",
+                                        if self.dark_page { ACCENT_HOVER } else { MUTED },
+                                    ) {
+                                        self.toggle_dark_page();
+                                    }
+                                }
                                 ui.add_space(10.0);
                                 if let (Some(book), Some(box_)) = (&self.book, first_active_box) {
                                     ui.label(
@@ -1694,6 +1978,75 @@ impl eframe::App for ReadAlong {
                             );
                         }
                     });
+
+                if self.search_open {
+                    egui::Panel::top("searchbar")
+                        .exact_size(44.0)
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(
+                            Frame::new()
+                                .fill(BG)
+                                .stroke(Stroke::new(1.0, CONTROL_STROKE)),
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.add_space(8.0);
+                                let field = ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_query)
+                                        .hint_text("Find in document")
+                                        .desired_width(220.0),
+                                );
+                                if self.search_focus {
+                                    field.request_focus();
+                                    self.search_focus = false;
+                                }
+                                if field.changed() {
+                                    self.refresh_search();
+                                }
+                                let (enter, shift) = ui.input(|i| {
+                                    (i.key_pressed(egui::Key::Enter), i.modifiers.shift)
+                                });
+                                if enter {
+                                    self.move_search(if shift { -1 } else { 1 });
+                                }
+                                ui.add_space(8.0);
+                                let count = if self.search_query.is_empty() {
+                                    String::new()
+                                } else if self.search_matches.is_empty() {
+                                    "No matches".to_string()
+                                } else {
+                                    format!(
+                                        "{} / {}",
+                                        self.search_index + 1,
+                                        self.search_matches.len()
+                                    )
+                                };
+                                ui.label(RichText::new(count).color(MUTED).size(12.0));
+                                ui.add_space(6.0);
+                                if glyph_button(ui, Glyph::ChevronLeft, MUTED)
+                                    .on_hover_text("Previous match (Shift+Enter)")
+                                    .clicked()
+                                {
+                                    self.move_search(-1);
+                                }
+                                if glyph_button(ui, Glyph::ChevronRight, MUTED)
+                                    .on_hover_text("Next match (Enter)")
+                                    .clicked()
+                                {
+                                    self.move_search(1);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if glyph_button(ui, Glyph::Close, MUTED)
+                                        .on_hover_text("Close find (Esc)")
+                                        .clicked()
+                                    {
+                                        self.search_open = false;
+                                    }
+                                });
+                            });
+                        });
+                }
 
                 // An opaque strip below the page. A floating translucent
                 // panel let the PDF text ghost through the controls, and egui
@@ -1815,7 +2168,7 @@ impl eframe::App for ReadAlong {
                 }
 
                 let mut seek = None;
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
                     if !has_document {
                         // Constrain the width: inside a ScrollArea the frame
                         // otherwise stretches its border to the full viewer.
@@ -1856,9 +2209,27 @@ impl eframe::App for ReadAlong {
                         }
                         return;
                     }
-                    let page_width = (ui.available_width() - 32.0).clamp(320.0, 720.0);
+                    let fit_width = (ui.available_width() - 32.0).clamp(320.0, 1200.0);
+                    let page_width = (fit_width * self.zoom).clamp(240.0, 1600.0);
                     let left = ((ui.available_width() - page_width) * 0.5).max(16.0);
                     let mut scroll_to = None;
+                    let mut search_target: Option<egui::Rect> = None;
+                    // One fill per contiguous strip: per-glyph translucent fills
+                    // overlap and compound into darker stripes inside a word.
+                    // Merging is per match, so it cannot span other matches.
+                    let search_boxes: Vec<(usize, Vec<CharBox>)> = self
+                        .document
+                        .as_ref()
+                        .map(|doc| {
+                            self.search_matches
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &(start, end))| {
+                                    (i, merge_line_boxes(&doc.boxes(start, end)))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     ui.horizontal_top(|ui| {
                         ui.add_space(left);
                         ui.vertical(|ui| {
@@ -1870,6 +2241,20 @@ impl eframe::App for ReadAlong {
                                     egui::Sense::click(),
                                 );
                                 let rect = response.rect;
+                                // Compute the target before the clip check: the
+                                // next match is usually on an off-screen page.
+                                if self.search_scroll && search_target.is_none() {
+                                    for (i, boxes) in &search_boxes {
+                                        if *i != self.search_index {
+                                            continue;
+                                        }
+                                        if let Some(b) = boxes.iter().find(|b| b.page == page_index)
+                                        {
+                                            search_target = Some(pdf::screen_box(page, *b, rect));
+                                            break;
+                                        }
+                                    }
+                                }
                                 if response.clicked() {
                                     seek = response
                                         .hover_pos()
@@ -1898,7 +2283,7 @@ impl eframe::App for ReadAlong {
                                         Color32::WHITE,
                                     );
                                 }
-                                let mut highlighted: Option<egui::Rect> = None;
+                                let mut highlighted: Vec<CharBox> = Vec::new();
                                 for b in sentence_boxes.iter().filter(|b| b.page == page_index) {
                                     let box_rect = pdf::screen_box(page, *b, rect);
                                     painter.rect_filled(
@@ -1906,10 +2291,7 @@ impl eframe::App for ReadAlong {
                                         4.0,
                                         sentence_fill,
                                     );
-                                    highlighted = Some(match highlighted {
-                                        Some(acc) => acc.union(box_rect),
-                                        None => box_rect,
-                                    });
+                                    highlighted.push(*b);
                                 }
                                 let word_target = union_box(
                                     &word_boxes
@@ -1945,29 +2327,50 @@ impl eframe::App for ReadAlong {
                                         3.0,
                                         word_fill,
                                     );
-                                    highlighted = Some(match highlighted {
-                                        Some(acc) => acc.union(box_rect),
-                                        None => box_rect,
-                                    });
+                                    highlighted.push(shown);
                                 }
-                                if let (Some(clip), Some((_, ink_texture))) =
-                                    (highlighted, &textures)
-                                {
-                                    painter.with_clip_rect(clip).image(
-                                        ink_texture.id(),
-                                        rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        Color32::WHITE,
-                                    );
+                                for (i, boxes) in &search_boxes {
+                                    for b in boxes.iter().filter(|b| b.page == page_index) {
+                                        let box_rect = pdf::screen_box(page, *b, rect);
+                                        painter.rect_filled(
+                                            box_rect.expand2(Vec2::new(2.0, 1.0)),
+                                            3.0,
+                                            if *i == self.search_index {
+                                                match_active_fill
+                                            } else {
+                                                match_fill
+                                            },
+                                        );
+                                        highlighted.push(*b);
+                                    }
+                                }
+                                if let Some((_, ink_texture)) = &textures {
+                                    // Clip to each strip, not one union of every
+                                    // match: a union spanning the page would
+                                    // repaint (and re-contrast) all its text.
+                                    for b in ink_clip_boxes(&highlighted, page_index) {
+                                        let clip = pdf::screen_box(page, b, rect);
+                                        painter.with_clip_rect(clip).image(
+                                            ink_texture.id(),
+                                            rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    }
                                 }
                                 ui.add_space(12.0);
                             }
                         });
                     });
-                    if self.last_scrolled != Some(current_sentence) {
+                    if self.search_scroll {
+                        if let Some(rect) = search_target {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
+                        self.search_scroll = false;
+                    } else if !self.search_open && self.last_scrolled != Some(current_sentence) {
                         if let Some(rect) = scroll_to {
                             ui.scroll_to_rect(rect, Some(Align::Center));
                         }
@@ -2090,6 +2493,11 @@ impl ReadAlong {
                             ("Page Up / Down", "Scroll the page"),
                             ("- / +", "Slower / faster"),
                             ("Ctrl+B", "Show / hide the library"),
+                            ("Ctrl+- / Ctrl+=", "Zoom out / in"),
+                            ("Ctrl+D", "Dark page"),
+                            ("Ctrl+F", "Find in the document"),
+                            ("Enter / Shift+Enter", "Next / previous match"),
+                            ("Esc", "Close the find bar"),
                             ("?", "This list"),
                         ] {
                             ui.label(RichText::new(key).monospace().size(12.0));
@@ -2559,6 +2967,38 @@ mod smoke {
     }
 
     #[test]
+    fn ink_clips_stay_on_their_own_lines() {
+        let clips = ink_clip_boxes(
+            &[
+                glyph(0, 0.0, 10.0, 8.0, 18.0),
+                glyph(0, 80.0, 80.0, 88.0, 88.0),
+            ],
+            0,
+        );
+        assert_eq!(clips.len(), 2);
+    }
+
+    #[test]
+    fn columns_on_one_row_do_not_join_into_one_strip() {
+        let merged = merge_line_boxes(&[
+            glyph(0, 0.0, 10.0, 8.0, 18.0),
+            glyph(0, 80.0, 10.0, 90.0, 18.0),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert!(!same_segment(merged[0], merged[1]));
+    }
+
+    #[test]
+    fn word_spaces_still_join_one_strip() {
+        let merged = merge_line_boxes(&[
+            glyph(0, 0.0, 10.0, 8.0, 18.0),
+            glyph(0, 11.0, 10.0, 18.0, 18.0),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert!(same_segment(merged[0], glyph(0, 12.0, 10.0, 16.0, 18.0)));
+    }
+
+    #[test]
     fn the_marker_slide_interpolates_page_space_boxes() {
         let mid = slide(
             glyph(0, 0.0, 10.0, 10.0, 20.0),
@@ -2602,6 +3042,31 @@ mod smoke {
     }
 
     #[test]
+    fn dark_highlights_use_their_own_palette() {
+        let light = highlight_colors(false);
+        let dark = highlight_colors(true);
+        assert_ne!(light, dark);
+        assert_eq!(light.0.a(), 150);
+        assert_eq!(dark.0.a(), 120);
+    }
+
+    #[test]
+    fn page_tuning_keeps_ink_mask_alpha() {
+        let mut pixels = [0, 100, 255, 255, 100, 100, 100, 64];
+        tune_page(&mut pixels, true, false);
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[2], 255);
+        assert!(pixels[1] < 100);
+        assert_eq!(pixels[7], 64);
+        let mut neutral = [100, 100, 100, 128];
+        tune_page(&mut neutral, false, true);
+        assert_eq!(neutral, [155, 155, 155, 128]);
+        let mut coloured = [0, 103, 166, 128];
+        tune_page(&mut coloured, false, true);
+        assert_eq!(coloured, [255, 152, 89, 128]);
+    }
+
+    #[test]
     fn library_filter_matches_names_and_categories() {
         let physics = LibraryEntry {
             path: PathBuf::from("/tmp/Handbook.pdf"),
@@ -2616,6 +3081,21 @@ mod smoke {
         assert!(library_matches(&physics, "PHYSICS"));
         assert!(!library_matches(&physics, "notes"));
         assert!(!library_matches(&notes, "physics"));
+    }
+
+    #[test]
+    fn find_matches_returns_case_insensitive_byte_ranges() {
+        assert_eq!(find_matches("banana", "ana"), [(1, 4), (3, 6)]);
+        assert_eq!(find_matches("Xi xi", "XI"), [(0, 2), (3, 5)]);
+        assert_eq!(find_matches("café CAFÉ", "café"), [(0, 5), (6, 11)]);
+        assert!(find_matches("abc", "").is_empty());
+    }
+
+    #[test]
+    fn step_index_wraps_around_the_match_list() {
+        assert_eq!(step_index(0, -1, 3), 2);
+        assert_eq!(step_index(2, 1, 3), 0);
+        assert_eq!(step_index(0, 1, 0), 0);
     }
 
     #[test]

@@ -40,9 +40,12 @@ Type an absolute PDF path or drag a PDF onto the window, then press **Load**.
 Opened PDFs stay in the sidebar library across restarts; the filter above the
 list searches file names and categories. Press **?** for the shortcut sheet:
 **Space** plays/pauses, **←/→** step sentences, **Page Up/Down** scroll,
-**-/+** changes speed, and **Ctrl+B** toggles the sidebar. The top bar shows the
-current page and sentence, with a hairline progress indicator while audio is
-generated.
+**-/+** changes speed, and **Ctrl+B** toggles the sidebar. **Ctrl+- / Ctrl+=**
+zooms the page and **Ctrl+D** toggles dark paper. The docbar also has **Ink**
+(high-contrast text), zoom and **Fit** controls. **Ctrl+F** opens Find:
+type to highlight every occurrence on the page, **Enter** / **Shift+Enter**
+steps through matches, and **Esc** closes the bar. The top bar shows the current
+page and sentence, with a hairline progress indicator while audio is generated.
 
 Use a library entry's **⋯** menu → **Delete audio…** to remove only that PDF's
 audio cache; the PDF itself is kept.
