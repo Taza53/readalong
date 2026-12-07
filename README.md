@@ -82,8 +82,9 @@ replaces that STFT with a version that adds a 9.6 kHz hum.
 
 If the GPU session cannot be created or produces bad audio, the decoder falls
 back to ORT's CPU provider. Phonemization, MFA alignment, PDF rendering,
-click-to-seek and speed control are unchanged. Inputs over Kokoro's 510-phoneme
-limit are split at spaces instead of being truncated. Audio is cached separately
+click-to-seek and speed control are unchanged. Inputs are decoded in chunks of at
+most 224 phonemes (Kokoro allows 510; larger calls overruns the WebGPU memory of
+a 6 GB card), split at spaces instead of truncated. Audio is cached separately
 per backend.
 
 ## Tests

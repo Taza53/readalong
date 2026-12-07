@@ -12,7 +12,10 @@ use std::time::Instant;
 pub const SAMPLE_RATE: u32 = 24_000;
 const VOICE: &str = "af_heart";
 const FILTER_HZ: f32 = 6_000.0;
-const MAX_TOKENS: usize = 510;
+/// Phonemes per decoder call. Kokoro accepts 510, but on a 6 GB card 510 OOMs
+/// every time and 256 OOMs on long lines; 224 peaks at ~2.7 GB with the UI
+/// open and ran clean every time. Chunks are cut at spaces.
+const MAX_TOKENS: usize = 224;
 const ENC_FEATURES: &str = "/encoder/MatMul_1_output_0";
 const ENC_RESHAPE: &str = "/encoder/Reshape_output_0";
 const ENC_RESHAPE_1: &str = "/encoder/Reshape_1_output_0";
@@ -137,7 +140,7 @@ pub fn enabled() -> bool {
 
 /// Identifies the audio this backend produces, for the audio cache key.
 pub fn identity() -> String {
-    format!("webgpu-v1_0-a03c5b0c-v10lex-ws-lp6000x2:{VOICE}")
+    format!("webgpu-v1_0-a03c5b0c-v10lex-ws-lp6000x2-c224:{VOICE}")
 }
 
 fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
@@ -372,14 +375,13 @@ impl Kokoro {
         for _ in 0..count {
             encoders.push(create_session(env, &encoder_model, false, enc_intra)?);
         }
-        let mut decoder = match create_session(env, &decoder_model, true, logical) {
-            Ok(session) => session,
+        let (mut decoder, mut gpu) = match create_session(env, &decoder_model, true, logical) {
+            Ok(session) => (session, true),
             Err(error) => {
                 eprintln!("webgpu: GPU session failed ({error:#}); using the CPU provider");
-                create_session(env, &decoder_model, false, logical)?
+                (create_session(env, &decoder_model, false, logical)?, false)
             }
         };
-        let mut gpu = true;
         let warm = encode(
             &mut encoders[0],
             &EncodeRequest {
@@ -572,7 +574,8 @@ impl Kokoro {
 #[cfg(test)]
 mod tests {
     use super::{
-        cpu_threads, low_pass, map_tokens, physical_cores, plan, split_tokens, SAMPLE_RATE,
+        cpu_threads, low_pass, map_tokens, physical_cores, plan, split_tokens, MAX_TOKENS,
+        SAMPLE_RATE,
     };
 
     /// Wall time of the WebGPU decoder for different token counts, three calls of
@@ -751,22 +754,22 @@ mod tests {
 
     #[test]
     fn splits_long_input_without_dropping_tokens() {
-        let tokens = vec![1; 1020];
+        let tokens = vec![1; MAX_TOKENS * 2];
         assert_eq!(
             split_tokens(&tokens)
                 .iter()
                 .map(|chunk| chunk.len())
                 .collect::<Vec<_>>(),
-            [510, 510]
+            [MAX_TOKENS, MAX_TOKENS]
         );
-        let mut tokens = vec![1; 600];
+        let mut tokens = vec![1; MAX_TOKENS + 90];
         tokens[100] = 16;
         assert_eq!(
             split_tokens(&tokens)
                 .iter()
                 .map(|chunk| chunk.len())
                 .collect::<Vec<_>>(),
-            [101, 499]
+            [101, MAX_TOKENS - 11]
         );
         assert!(split_tokens(&[]).is_empty());
     }
